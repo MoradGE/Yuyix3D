@@ -4134,8 +4134,12 @@ impl State {
             }
         }
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
+        #[cfg(feature = "diagnostics")]
+        list.pass_begin(crate::host::passtimes::Kind::Dispatch, || crate::pipeline::label(self.pipeline as This));
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        #[cfg(feature = "diagnostics")]
+        list.pass_end();
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -4812,8 +4816,12 @@ impl State {
                     if x > 65_535 {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
+                    #[cfg(feature = "diagnostics")]
+                    list.pass_begin(crate::host::passtimes::Kind::Mesh, || crate::pipeline::label(self.pipeline as This));
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    #[cfg(feature = "diagnostics")]
+                    list.pass_end();
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -5296,11 +5304,15 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            #[cfg(feature = "diagnostics")]
+            list.pass_begin(crate::host::passtimes::Kind::Draw, || crate::pipeline::label(self.pipeline as This));
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            list.pass_end();
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -5482,11 +5494,15 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            #[cfg(feature = "diagnostics")]
+            list.pass_begin(crate::host::passtimes::Kind::Draw, || crate::pipeline::label(self.pipeline as This));
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            list.pass_end();
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -5846,6 +5862,15 @@ impl State {
                 if kind == MESH {
                     self.mesh_scissor(list, true);
                 }
+                #[cfg(feature = "diagnostics")]
+                list.pass_begin(
+                    match kind {
+                        DISPATCH => crate::host::passtimes::Kind::IndirectDispatch,
+                        MESH => crate::host::passtimes::Kind::IndirectMesh,
+                        _ => crate::host::passtimes::Kind::IndirectDraw,
+                    },
+                    || crate::pipeline::label(self.pipeline as This),
+                );
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
                 unsafe {
@@ -5858,6 +5883,8 @@ impl State {
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
                 };
+                #[cfg(feature = "diagnostics")]
+                list.pass_end();
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }

@@ -52,6 +52,10 @@ pub(crate) struct Pending {
     /// The last title frame a draw asked for it and found it not made
     /// ([`newest`]).
     asked_frame: AtomicU64,
+    /// What its draws and dispatches are summed under in the pass times
+    /// (`VICTORY_PASS_TIMES`), made on first use ([`Pending::label`]).
+    #[cfg(feature = "diagnostics")]
+    label: OnceLock<Arc<str>>,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -304,6 +308,18 @@ unsafe impl Send for Pending {}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
 
+/// A program's name as its container carries it (`..._Wrapped`), if any.
+#[cfg(feature = "diagnostics")]
+fn program_name(container: &[u8]) -> Option<String> {
+    const END: &[u8] = b"_Wrapped";
+    let at = container.windows(END.len()).position(|w| w == END)?;
+    let start = container[..at]
+        .iter()
+        .rposition(|&b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b':'))
+        .map_or(0, |i| i + 1);
+    (at - start >= 4).then(|| String::from_utf8_lossy(&container[start..at]).into_owned())
+}
+
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         Self::new_with(shaders, graphics, DeadRtPolicy::current())
@@ -337,7 +353,27 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            #[cfg(feature = "diagnostics")]
+            label: OnceLock::new(),
         }
+    }
+
+    /// The name its draws and dispatches are summed under in the pass
+    /// times: each shader's program name as its container carries it, else
+    /// the stage and hash; `builder` puts `bvh-builder` in front.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn label(&self, builder: bool) -> Arc<str> {
+        self.label
+            .get_or_init(|| {
+                let parts: Vec<String> = self
+                    .shaders
+                    .iter()
+                    .map(|s| program_name(&s.container).unwrap_or_else(|| format!("{} {}", s.stage, s.hash)))
+                    .collect();
+                let text = parts.join(" + ");
+                Arc::from(if builder { format!("bvh-builder {text}") } else { text })
+            })
+            .clone()
     }
 
     pub(super) fn key(&self) -> &str {

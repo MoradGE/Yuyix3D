@@ -678,6 +678,45 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
             context.Rip = unsafe { (rsp as *const u64).read() };
             context.Rsp += 8;
         } else {
+            // (Yuyix3D) A function with a frame register (most often rbp) is
+            // unwound from it: `RtlVirtualUnwind` reads the stack at that
+            // register, not at rsp. In a thread suspended by the profiler it
+            // can hold anything at that moment (a read of 0xd2 ended a run,
+            // 2026-11-27, in ntdll under this call from `profile`); a frame
+            // register outside the thread's stack ends the walk here.
+            // SAFETY: `entry` is a runtime function entry of `image` (12
+            // bytes); its third word is the unwind information's RVA, whose
+            // fourth byte holds the frame register in its low four bits.
+            let frame_register = unsafe {
+                let info = (entry as *const u32).add(2).read();
+                if info & 1 != 0 {
+                    0 // (an entry that points at another: not looked into)
+                } else {
+                    ((image as usize + info as usize + 3) as *const u8).read() & 0x0f
+                }
+            };
+            if frame_register != 0 {
+                let value = match frame_register {
+                    1 => context.Rcx,
+                    2 => context.Rdx,
+                    3 => context.Rbx,
+                    4 => context.Rsp,
+                    5 => context.Rbp,
+                    6 => context.Rsi,
+                    7 => context.Rdi,
+                    8 => context.R8,
+                    9 => context.R9,
+                    10 => context.R10,
+                    11 => context.R11,
+                    12 => context.R12,
+                    13 => context.R13,
+                    14 => context.R14,
+                    _ => context.R15,
+                } as usize;
+                if value < low || value >= high {
+                    break;
+                }
+            }
             let (mut data, mut frame) = (null_mut(), 0);
             // SAFETY: `entry` belongs to `image`; the context is our copy.
             unsafe {

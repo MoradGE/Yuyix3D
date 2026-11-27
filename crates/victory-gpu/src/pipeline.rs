@@ -307,6 +307,17 @@ pub(crate) fn builder_quarantined(this: This) -> bool {
     is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
 }
 
+/// The name the pass times (`VICTORY_PASS_TIMES`) sum the title pipeline
+/// `this`'s draws and dispatches under.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn label(this: This) -> Arc<str> {
+    if this.is_null() {
+        return Arc::from("no pipeline");
+    }
+    let p = pipeline(this);
+    p.host.label(p.builder)
+}
+
 /// Whether the title's pipeline `this` is one of the structure builder's.
 #[cfg(windows)]
 pub(crate) fn is_builder(this: This) -> bool {

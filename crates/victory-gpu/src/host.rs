@@ -1296,6 +1296,10 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// With `VICTORY_PASS_TIMES=1`: the stamps around its commands
+    /// ([`passtimes`]).
+    #[cfg(feature = "diagnostics")]
+    passes: Mutex<Option<Option<passtimes::Passes>>>,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -3846,6 +3850,8 @@ mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
+#[cfg(feature = "diagnostics")]
+pub(crate) mod passtimes;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
@@ -4276,6 +4282,8 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                passes: Mutex::new(None),
             })
         }
     }
@@ -6484,6 +6492,10 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        if passtimes::on() {
+            passtimes::close(&self.passes, &self.list);
+        }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -6587,6 +6599,10 @@ impl HostList {
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        #[cfg(feature = "diagnostics")]
+        if passtimes::on() {
+            passtimes::reset(&self.passes);
+        }
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
@@ -7078,6 +7094,24 @@ impl HostList {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
         list.cast().ok()
+    }
+
+    /// A title command of `kind` named `name` (or the layer's clamp) is
+    /// about to be recorded: its stamp before (`VICTORY_PASS_TIMES=1`;
+    /// nothing without).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn pass_begin(&self, kind: passtimes::Kind, name: impl FnOnce() -> std::sync::Arc<str>) {
+        if passtimes::on() {
+            passtimes::begin(&self.passes, &self.list, kind, name);
+        }
+    }
+
+    /// The command of [`HostList::pass_begin`] is recorded: its stamp after.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn pass_end(&self) {
+        if passtimes::on() {
+            passtimes::end(&self.passes, &self.list);
+        }
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -9327,6 +9361,8 @@ impl Meter {
         two_queues::line(frames);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
+        #[cfg(feature = "diagnostics")]
+        passtimes::line(frames);
         crate::shadow::back_line(frames);
         submit_split_line(frames);
         fresh_open_line(frames);

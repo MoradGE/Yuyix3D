@@ -112,6 +112,24 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if skip_rt && named(shaders, b"CS_RaytracingResolve") {
         return Some("shades ray-tracing hits without BVH, left out");
     }
+    // (Yuyix3D, after edsuuu/VI-BR-PORT ab4571df and 1556de82) The title's
+    // bvh_skinning programs pose every animated mesh (and its motion) once
+    // more, only for the ray-tracing structures; with the builder off nothing
+    // reads what they write. All 30 entry points named CSComputeSkinning* in
+    // the title's shader file are bvh_skinning's; the picture's own skinning
+    // (CS_PedStandardSkinning*, CS_PosOnlyLodSkinning*, the cloth's) is named
+    // otherwise. There: opening cutscene 6.8 -> 10.2 fps, faces and light
+    // unchanged. Here, Series S on an RTX 3060 Ti, the CSComputeSkinning*
+    // dispatches took ~35 ms of the card's ~100 a frame in the prison.
+    // `VICTORY_RT_SKIN=1` runs them.
+    static SKIP_RT_SKIN: OnceLock<bool> = OnceLock::new();
+    let skip_skin = *SKIP_RT_SKIN.get_or_init(|| {
+        std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
+            && std::env::var_os("VICTORY_RT_SKIN").is_none_or(|v| v != "1")
+    });
+    if skip_skin && named(shaders, b"CSComputeSkinning") {
+        return Some("skins meshes only for the ray-tracing structures, builder off (VICTORY_RT_SKIN=1 runs it), left out");
+    }
     static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
     let skip_activate = *SKIP_ACTIVATE_RAYS.get_or_init(|| {
         let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");

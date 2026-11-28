@@ -142,6 +142,16 @@ const POPS_PACKER: u16 = 25;
 /// The operand `src_pops_exiting_wave_id`.
 const POPS_EXITING: u8 = 239;
 
+/// Whether pixel float colour outputs are held to the console's HDR range
+/// `[-65024, 65024]` (`VICTORY_HDR_CLAMP=0`: off). From aki-gta6/aki-runtime
+/// 01f6f31 via ProjectLeonida/mandy 1411b6c.
+fn hdr_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HDR_CLAMP").is_none_or(|v| v != "0"))
+}
+
+const HDR_MAX: f32 = 65024.0;
+
 /// The instructions inside a pixel program's ordered section
 /// (primitive-ordered pixel shading, which the console compiler makes of
 /// rasterizer ordered views): from the write of `POPS_PACKER`, along every
@@ -291,6 +301,12 @@ struct Lower<'a> {
     root_copy: Option<V>,
     /// Whether the page [`Lower::memory`] last looked for has a copy.
     page_there: Option<V>,
+    /// The looks in the directory of title memory that loads of a program
+    /// that walks have made so far ([`Lower::memory_near`]), in the order
+    /// they were lowered.
+    looks: Vec<Look>,
+    /// The IR blocks' immediate dominators, once a load asked for them.
+    idom: Option<Vec<usize>>,
     mask_phis: HashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
@@ -412,6 +428,30 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+}
+
+/// One look in the directory of title memory ([`Lower::memory_near`]): what
+/// a later load of the same 64 KiB page needs in place of a look of its own.
+#[derive(Clone, Copy)]
+struct Look {
+    /// The IR block whose code made it. (Its values are made at the top of
+    /// that block's code, in no branch of an instruction's own: they hold in
+    /// every block that one dominates.)
+    ir: usize,
+    /// The address registers' values the load named, before its offset.
+    base: (V, V),
+    /// The page's number (clamped: its entry in the directory).
+    page: V,
+    /// The heap slot of the copy's view and the page's first byte in it.
+    slot: V,
+    start: V,
+    /// Whether the page has a copy.
+    there: V,
+    /// The host block `slot` and `start` are made in (not in a branch of an
+    /// instruction's own), and the handle of the view at `slot` if that
+    /// block has one.
+    home: usize,
+    view: Option<V>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -1439,6 +1479,13 @@ fn own_bits_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_NAN_SCRUB=1` (off by default): see `Lower::scrub_nan`. Ported from this fork's
+/// earlier base (77e13a9).
+fn nan_scrub() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1"))
+}
+
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
@@ -1709,6 +1756,23 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
 
 fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
+}
+
+/// Where a program's constant table starts in its code: where its
+/// instructions end, unless a load at a fixed offset reads below that (then
+/// at `lowest`, the lowest offset any load or descriptor names). The
+/// program's constants follow its instructions, and a load at a computed
+/// offset reads them, not instruction bytes.
+pub(super) fn code_table_start(p: &crate::ir::Program, addresses: &[&crate::resource::Address], lowest: u32) -> u32 {
+    let code_end = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .map(|i| i.machine.offset + 4 * i.machine.words.len())
+        .max()
+        .unwrap_or(0) as u32;
+    let fixed_below = addresses.iter().any(|a| a.dynamic.is_none() && a.offset < code_end);
+    if fixed_below { lowest } else { lowest.max(code_end & !3) }
 }
 
 impl<'a> Lower<'a> {
@@ -2011,6 +2075,8 @@ impl<'a> Lower<'a> {
             coherent: HashSet::new(),
             root_copy: None,
             page_there: None,
+            looks: Vec::new(),
+            idom: None,
             ordered: if x.native.stage == HwStage::Ps {
                 ordered_section(p)
             } else {
@@ -2127,22 +2193,22 @@ impl<'a> Lower<'a> {
         let (g, base, len) = match self.code_table {
             Some(t) => t,
             None => {
-                let first = self
+                let addresses: Vec<&crate::resource::Address> = self
                     .x
                     .res
                     .scalar
                     .iter()
-                    .map(|s| s.1)
+                    .map(|s| &s.1)
                     .chain(self.x.res.descriptors.iter().flat_map(|d| {
                         d.source.leaves().into_iter().filter_map(|l| match l {
-                            Source::Built { address, .. } => Some(*address),
+                            Source::Built { address, .. } => Some(address),
                             _ => None,
                         })
                     }))
                     .filter(|a| a.param == CODE)
-                    .map(|a| a.offset & !3)
-                    .min()
-                    .ok_or("a code table")?;
+                    .collect();
+                let lowest = addresses.iter().map(|a| a.offset & !3).min().ok_or("a code table")?;
+                let first = code_table_start(self.x.p, &addresses, lowest);
                 let code = &self.x.native.code;
                 let words: Vec<u32> = code
                     .get(first as usize..)
@@ -3509,9 +3575,18 @@ impl<'a> Lower<'a> {
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
-        use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        let page = self.memory_page(lo, hi);
+        let (slot, start, there) = self.memory_entry(page, guard, store);
+        self.page_there = Some(there);
+        self.memory_view(slot, start, lo)
+    }
+
+    /// The number of the 64 KiB page of the address `lo`, `hi`: its entry in
+    /// the directory.
+    fn memory_page(&mut self, lo: V, hi: V) -> V {
+        use super::shader::MEMORY_PAGES;
         let c = self.cur;
-        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let i32t = self.s.t.i32;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k16, k8) = (k(self, 16), k(self, 0xFF));
         let low = self.s.m.bin(c, Bin::LShr, lo, k16);
@@ -3525,6 +3600,20 @@ impl<'a> Lower<'a> {
             .s
             .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[page, last]);
         self.s.m.tag(page, Tag::Clamp);
+        page
+    }
+
+    /// The look in the directory for `page` ([`Lower::memory_page`]): the heap
+    /// slot of the view of the copy that holds it (the null view's without a
+    /// copy, and with `store` for a page that is not to be written), the
+    /// page's first byte in that view, and whether there is a copy. Leaves
+    /// the number of a page without one for the host, for lanes that run
+    /// (`guard`). Goes on in another block.
+    fn memory_entry(&mut self, page: V, guard: Option<V>, store: bool) -> (V, V, V) {
+        use super::shader::{MEMORY_FAULTS, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        let c = self.cur;
+        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let k3 = k(self, 3);
         let at = self.s.m.bin(c, Bin::Shl, page, k3);
         let directory = self.s.root_srv_handle(SLOT_MEMORY);
@@ -3570,7 +3659,7 @@ impl<'a> Lower<'a> {
         );
         self.end_guarded(noting, &[]);
         let c = self.cur;
-        self.page_there = Some(self.s.m.cmp(c, pred::NE, copy, zero));
+        let there = self.s.m.cmp(c, pred::NE, copy, zero);
         let copy = if store {
             let closed = self.s.m.cmp(c, pred::SLT, number, zero);
             self.s.m.select(c, closed, zero, copy)
@@ -3579,14 +3668,226 @@ impl<'a> Lower<'a> {
         };
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
+        (slot, start, there)
+    }
+
+    /// The raw view at heap slot `slot` and the byte in it of the address
+    /// whose low dword is `lo`, for a page that begins at byte `start` there
+    /// ([`Lower::memory_entry`]).
+    fn memory_view(&mut self, slot: V, start: V, lo: V) -> (V, V) {
+        let c = self.cur;
         // The builder's threads read what others of the dispatch wrote (a
         // refit climbs from children to parents): globally coherent.
         let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
         let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
-        let k64k = k(self, 0xFFFF);
+        let k64k = self.s.m.i32(0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
         (h, byte)
+    }
+
+    /// Whether this program's loads by address share their looks in the
+    /// directory ([`Lower::memory_near`]): the programs that walk the
+    /// title's structures. Not the structure builder's (they also store, and
+    /// are not what a frame's time goes to), and not with
+    /// `VICTORY_MEMORY_NEAR=0`.
+    fn memory_shares(&self) -> bool {
+        super::memory_near() && !crate::spill::is_spilled(self.x.native)
+    }
+
+    /// [`Lower::memory`] for a read of a program that walks the title's
+    /// structures; `base` is what names the address before the
+    /// instruction's offset (its address registers' values).
+    ///
+    /// A read of the page an earlier read looked up takes that look's copy
+    /// and start: no load from the directory, no test for a missing page.
+    ///
+    /// This form gives a view's handle, for the node test's own loads; it
+    /// saves the look but picks the view anew (a handle cannot be joined).
+    /// [`Lower::memory_near_words`] reads through the earlier look's view.
+    pub(super) fn memory_near(&mut self, lo: V, hi: V, base: (V, V), guard: Option<V>) -> (V, V) {
+        if !self.memory_shares() {
+            return self.memory(lo, hi, guard, false);
+        }
+        let page = self.memory_page(lo, hi);
+        let (slot, start, there) = match self.look_before(base) {
+            None => self.memory_entry(page, guard, false),
+            Some(earlier) => {
+                let look = self.looks[earlier];
+                let head = self.cur;
+                let same = self.s.m.cmp(head, pred::EQ, page, look.page);
+                let near = self.s.m.bin(head, Bin::And, same, look.there);
+                let (far, join) = (self.s.m.new_block(), self.s.m.new_block());
+                self.s.m.terminate(head, Term::CondBr(near, join, far));
+                self.cur = far;
+                let (slot, start, there) = self.memory_entry(page, guard, false);
+                let far_end = self.cur;
+                self.s.m.terminate(far_end, Term::Br(join));
+                self.cur = join;
+                self.memory_joined(join, (head, look.slot, look.start, look.there), (far_end, slot, start, there))
+            }
+        };
+        self.page_there = Some(there);
+        let (view, byte) = self.memory_view(slot, start, lo);
+        self.looks.push(Look {
+            ir: self.cur_ir,
+            base,
+            page,
+            slot,
+            start,
+            there,
+            home: self.cur,
+            view: Some(view),
+        });
+        (view, byte)
+    }
+
+    /// The slot, the start and "there is a copy" of a look at `join`, from
+    /// the earlier look's (coming from block `near.0`) and this read's own
+    /// (from `far.0`).
+    fn memory_joined(&mut self, join: usize, near: (usize, V, V, V), far: (usize, V, V, V)) -> (V, V, V) {
+        let (i32t, i1t) = (self.s.t.i32, self.s.t.i1);
+        let mut joined = |ty, a: V, b: V| {
+            let phi = self.s.m.phi(join, ty);
+            self.s.m.set_phi(phi, vec![(a, near.0), (b, far.0)]);
+            phi
+        };
+        (joined(i32t, near.1, far.1), joined(i32t, near.2, far.2), joined(i1t, near.3, far.3))
+    }
+
+    /// `n` dwords at `byte` of the raw view `h`, read by one call.
+    fn memory_words(&mut self, h: V, byte: V, n: u8) -> Vec<V> {
+        let c = self.cur;
+        let (iu, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let mask = self.s.m.i8((1u8 << n) - 1);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        (0..n)
+            .map(|k| {
+                let x = self.s.m.extract(c, r, u32::from(k));
+                self.as_int(x)
+            })
+            .collect()
+    }
+
+    /// The `n` dwords at the address `lo`, `hi` of title memory, for a
+    /// program that walks ([`Lower::memory_shares`]); see
+    /// [`Lower::memory_near`].
+    fn memory_near_words(&mut self, lo: V, hi: V, base: (V, V), guard: Option<V>, n: u8) -> Vec<V> {
+        let page = self.memory_page(lo, hi);
+        let Some(earlier) = self.look_before(base) else {
+            let (slot, start, there) = self.memory_entry(page, guard, false);
+            self.page_there = Some(there);
+            let (view, byte) = self.memory_view(slot, start, lo);
+            self.looks.push(Look {
+                ir: self.cur_ir,
+                base,
+                page,
+                slot,
+                start,
+                there,
+                home: self.cur,
+                view: Some(view),
+            });
+            return self.memory_words(view, byte, n);
+        };
+        let look = self.looks[earlier];
+        let head = self.cur;
+        let same = self.s.m.cmp(head, pred::EQ, page, look.page);
+        let near = self.s.m.bin(head, Bin::And, same, look.there);
+        let (short, far, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(head, Term::CondBr(near, short, far));
+        // The earlier look's page: its view, the same start.
+        self.cur = short;
+        let view = match look.view {
+            Some(view) => view,
+            None if look.base == base => {
+                let view = self.memory_handle(look.home, look.slot);
+                self.looks[earlier].view = Some(view);
+                view
+            }
+            None => self.memory_handle(short, look.slot),
+        };
+        let k64k = self.s.m.i32(0xFFFF);
+        let within = self.s.m.bin(short, Bin::And, lo, k64k);
+        let byte = self.s.m.bin(short, Bin::Add, look.start, within);
+        let near_words = self.memory_words(view, byte, n);
+        self.s.m.terminate(short, Term::Br(join));
+        // Another page: a look of its own.
+        self.cur = far;
+        let (slot, start, there) = self.memory_entry(page, guard, false);
+        let (view, byte) = self.memory_view(slot, start, lo);
+        let far_words = self.memory_words(view, byte, n);
+        let far_end = self.cur;
+        self.s.m.terminate(far_end, Term::Br(join));
+        self.cur = join;
+        let i32t = self.s.t.i32;
+        let words = near_words
+            .iter()
+            .zip(&far_words)
+            .map(|(&a, &b)| {
+                let phi = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(phi, vec![(a, short), (b, far_end)]);
+                phi
+            })
+            .collect();
+        let (slot, start, there) =
+            self.memory_joined(join, (short, look.slot, look.start, look.there), (far_end, slot, start, there));
+        self.page_there = Some(there);
+        self.looks.push(Look {
+            ir: self.cur_ir,
+            base,
+            page,
+            slot,
+            start,
+            there,
+            home: join,
+            view: None,
+        });
+        words
+    }
+
+    /// The handle of the raw view of title memory at heap slot `slot`, made
+    /// in `block`.
+    fn memory_handle(&mut self, block: usize, slot: V) -> V {
+        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
+        self.s.heap_handle(block, slot, false, true, (11 | 0x1000 | coherent, 0))
+    }
+
+    /// The earlier look (its place in `looks`) a read from `base` in the
+    /// block being lowered may take its page from ([`Lower::memory_near`]):
+    /// the first one from the same address registers (a record's dwords: its
+    /// view serves them all), else the latest.
+    fn look_before(&mut self, base: (V, V)) -> Option<usize> {
+        if self.looks.is_empty() {
+            return None;
+        }
+        if self.idom.is_none() {
+            let p = self.x.p;
+            let order = crate::ir::reverse_postorder(&p.blocks);
+            self.idom = Some(crate::ir::idoms(&p.blocks, &order, &self.rpo));
+        }
+        let idom = self.idom.as_ref().expect("made above");
+        // This block and those that dominate it, up to the header of the
+        // innermost loop around it: a look from before the loop is of
+        // another node.
+        let mut above = vec![self.cur_ir];
+        let mut d = self.cur_ir;
+        while !self.counters.contains_key(&d) && idom[d] != d && idom[d] != usize::MAX {
+            d = idom[d];
+            above.push(d);
+        }
+        let known = |l: &Look| above.contains(&l.ir);
+        self.looks
+            .iter()
+            .position(|l| known(l) && l.base == base)
+            .or_else(|| self.looks.iter().rposition(known))
     }
 
     /// The title address in the root view `src` is built around, in a program
@@ -3670,8 +3971,8 @@ impl<'a> Lower<'a> {
             let v = inst.read(Reg::V(areg + k)).ok_or("a global address")?;
             l.i32_of(v)
         };
-        let (lo, hi) = (word(self, 0)?, word(self, 1)?);
-        let (lo, hi) = self.address_plus(lo, hi, i32::from(*offset));
+        let base = (word(self, 0)?, word(self, 1)?);
+        let (lo, hi) = self.address_plus(base.0, base.1, i32::from(*offset));
         let guard = self.guard(b, i)?;
         let (i32t, res, void) = (self.s.t.i32, self.s.t.res_ret, self.s.t.void);
         let iu = self.s.m.undef(i32t);
@@ -3689,6 +3990,13 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
+            if self.memory_shares() {
+                let words = self.memory_near_words(lo, hi, base, guard, n);
+                for (k, x) in words.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
+                return Ok(());
+            }
             let (h, byte) = self.memory(lo, hi, guard, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
@@ -4100,6 +4408,23 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// With `VICTORY_NAN_SCRUB=1`, `f` or 0 where it is NaN or an infinity. Used on the
+    /// colours pixel shaders write and on float image stores: one such value reaching the
+    /// title's bloom, blur or the upscaler spreads into black patches that stay in its
+    /// history (black blobs on NVIDIA). Not what the console does, so it is a switch.
+    fn scrub_nan(&mut self, f: V) -> V {
+        if !nan_scrub() {
+            return f;
+        }
+        // |f| >= inf, unordered: true for NaN too (an infinity alone whitened the picture).
+        let c = self.cur;
+        let a = self.unary(6, f);
+        let inf = self.s.m.f32(0x7f80_0000);
+        let bad = self.s.m.cmp(c, pred::UGE, a, inf);
+        let zero = self.s.m.f32(0);
+        self.s.m.select(c, bad, zero, f)
+    }
+
     fn unary(&mut self, op: u32, f: V) -> V {
         self.s.op(
             self.cur,
@@ -4246,6 +4571,22 @@ impl<'a> Lower<'a> {
         let is0 = self.s.m.cmp(c, pred::EQ, w, zero);
         let keep = self.s.m.bin(c, Bin::Or, full, is0);
         self.s.m.select(c, keep, r, t)
+    }
+
+    /// Holds a pixel float colour output to `[-65024, 65024]` (`VICTORY_HDR_CLAMP`).
+    /// Prevents >65504 values from becoming `+Inf` in 16-bit float host targets
+    /// (which the title's tonemap turns into black blobs/glitter).
+    fn clamp_hdr(&mut self, f: V) -> V {
+        if !hdr_clamp() {
+            return f;
+        }
+        let c = self.cur;
+        let min = self.s.m.f32((-HDR_MAX).to_bits());
+        let max = self.s.m.f32(HDR_MAX.to_bits());
+        let lo = self.binary(35, f, min); // FMax
+        let hi = self.binary(36, lo, max); // FMin
+        let nan = self.is_nan_f32(f);
+        self.s.m.select(c, nan, max, hi)
     }
 
     /// Whether an f32 value is NaN, tested in integer arithmetic so host
@@ -10045,15 +10386,17 @@ impl<'a> Lower<'a> {
             return Err("a 16-bit result outside a VGPR");
         };
         let mut high = v.opsel >> 3 & 1 != 0;
-        // SDWA: the word written, the other one kept (preserve) or zero
-        // (pad; a sign extension above the high word adds nothing).
+        // UNUSED_SEXT extends bit 15 only for WORD_0. WORD_1 has
+        // nothing above it to extend, and its low word is zero-padded.
         let mut keep = true;
+        let mut sext = false;
         if let Some(sd) = v.sdwa {
             match (sd.dst_sel, sd.dst_unused) {
                 (4, 2) => {}
                 (5, 2) => high = true,
-                (4 | 6, _) => keep = false,
-                (5, _) => (high, keep) = (true, false),
+                (4, 1) => (keep, sext) = (false, true),
+                (4, 0) | (6, 0..=2) => keep = false,
+                (5, 0 | 1) => (high, keep) = (true, false),
                 _ => return Err("an SDWA destination of a 16-bit operation"),
             }
         }
@@ -10064,7 +10407,10 @@ impl<'a> Lower<'a> {
         };
         let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
         let x = self.s.m.bin(c, Bin::And, x, low);
-        let r = if high {
+        let r = if sext {
+            let shifted = self.s.m.bin(c, Bin::Shl, x, k16);
+            self.s.m.bin(c, Bin::AShr, shifted, k16)
+        } else if high {
             let o = self.s.m.bin(c, Bin::And, old, low);
             let x = self.s.m.bin(c, Bin::Shl, x, k16);
             self.s.m.bin(c, Bin::Or, o, x)
@@ -11798,6 +12144,9 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
+            for v in &mut vals {
+                *v = self.scrub_nan(*v);
+            }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
@@ -13187,6 +13536,8 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        // A colour a pixel shader writes (`VICTORY_NAN_SCRUB`).
+        let colour = self.s.pixel && matches!(e.target, Target::Color(_));
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -13202,16 +13553,26 @@ impl<'a> Lower<'a> {
                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
                 x = self.as_int(f);
             }
+            let is_ps = !mesh && matches!(self.x.native.stage, HwStage::Ps);
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
+            // A colour into a 16-bit float host target, held to the console's
+            // HDR range (`VICTORY_HDR_CLAMP`); `colour`, above, is a colour a
+            // pixel shader writes, NaN-scrubbed with `VICTORY_NAN_SCRUB`.
+            let hdr = is_ps && el.kind == 16;
             let (suffix, x) = match el.comp {
-                9 if half.is_some() => (".f32", self.as_float(x)),
+                9 if half.is_some() => {
+                    let f = self.as_float(x);
+                    let f = if colour { self.scrub_nan(f) } else { f };
+                    (".f32", if hdr { self.clamp_hdr(f) } else { f })
+                }
                 9 => {
                     let f = match self.floats.get(&value) {
                         Some(&f) => f,
                         None => self.as_float(x),
                     };
-                    (".f32", f)
+                    let f = if colour { self.scrub_nan(f) } else { f };
+                    (".f32", if hdr { self.clamp_hdr(f) } else { f })
                 }
                 _ => (".i32", x),
             };
@@ -14313,5 +14674,32 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+
+    #[test]
+    fn sdwa_16bit_reserved_dst_unused_is_refused() {
+        for dst_sel in [4u32, 5] {
+            // v_cvt_i16_f16_sdwa v1, v0 dst_sel:{WORD_0,WORD_1} dst_unused:3 (reserved);
+            // ds_write_b32 v0, v1 to keep v1 live.
+            let sdwa_ext = (dst_sel << 8) | (3 << 11) | (4 << 16);
+            let words = [
+                0x7E02_A6F9, // v_cvt_i16_f16 v1, sdwa
+                sdwa_ext,
+                0xD834_0000,
+                0x0000_0100, // ds_write_b32 v0, v1
+                S_ENDPGM,
+            ];
+            let err = lowers(&words, 1 << 15).expect_err("reserved dst_unused must fail");
+            assert!(
+                matches!(
+                    err,
+                    crate::ShaderError::Unsupported {
+                        what: "an SDWA destination of a 16-bit operation",
+                        ..
+                    }
+                ),
+                "unexpected error for dst_sel={dst_sel}: {err}"
+            );
+        }
     }
 }

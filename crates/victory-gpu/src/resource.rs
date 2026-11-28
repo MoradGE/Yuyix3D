@@ -1886,7 +1886,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept(budget)
                 < room_line(budget)
         }
         None => filled < WITHOUT_BUDGET,
@@ -1895,7 +1895,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
-/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072; 0: none, as
+/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (not given: 3,072, or
+/// three tenths of a smaller card's `budget`, [`targets_most`]; 0: none, as
 /// before) less what such copies hold now.
 ///
 /// Measured (runs 193, 197, 198): 652 MB of them before the world, 2,255
@@ -1921,15 +1922,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 /// for targets against a line of 9,527 MB). The reserve comes back when
 /// the targets grow by 64 MiB again (a new scene's), for as long again.
 #[cfg(windows)]
-pub(crate) fn targets_room_kept() -> u64 {
+pub(crate) fn targets_room_kept(budget: u64) -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+            .map(|mb| mb.min(8192) << 20)
     });
+    let most = targets_most(asked, budget);
     static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let settle = *SETTLE.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
@@ -1939,6 +1941,10 @@ pub(crate) fn targets_room_kept() -> u64 {
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
+    // The most the targets have held this run: what the room is sized by
+    // (`targets_kept_from_peak`), unless the switch above set it flat.
+    static PEAK: AtomicU64 = AtomicU64::new(0);
+    let peak = PEAK.fetch_max(targets, Relaxed).max(targets);
     // The targets' bytes at their last change of 64 MiB or more, and when
     // they last grew by that much.
     static GREW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -1947,7 +1953,34 @@ pub(crate) fn targets_room_kept() -> u64 {
     let (last, since) = targets_seen(last, since, targets, now);
     GREW[0].store(last, Relaxed);
     GREW[1].store(since, Relaxed);
-    targets_kept(most, targets, now.saturating_sub(since), settle)
+    static FLAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FLAT.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_TARGETS_MB").is_some()) {
+        return targets_kept(most, targets, now.saturating_sub(since), settle);
+    }
+    targets_kept_from_peak(most, targets, peak)
+}
+
+/// The most [`targets_room_kept`] keeps: `asked` (`VICTORY_CARD_ROOM_FOR_TARGETS_MB`)
+/// if given, else 3,072 MiB, but no more than three tenths of the card's
+/// `budget` (0: not known, the 3,072).
+///
+/// The 3,072 were measured on 12 GB cards at 1440p (budgets of 10.2 to
+/// 10.6 GB, where three tenths are more than that, so nothing changes
+/// there). On an 8 GB card (RTX 3060 Ti, 3070, 3070 Ti: budgets of 4.9 to
+/// 7.3 GB, docs/windows-memory.md) a flat 3,072 kept 40 to 60 % of the
+/// budget from the texture queue: the scene stayed black with the queue
+/// "waiting for room", and a reserve of 1,536 MB brought it back. Three
+/// tenths give 1,470 MB of a 4.9 GB budget and 2,190 MB of 7.3 GB, which
+/// still holds the targets of the Series S profile (1080p out) and most of
+/// 1440p's first frame; past it the targets only take room as they come.
+#[cfg(any(windows, test))]
+fn targets_most(asked: Option<u64>, budget: u64) -> u64 {
+    const MOST: u64 = 3072 << 20;
+    match asked {
+        Some(asked) => asked,
+        None if budget == 0 => MOST,
+        None => MOST.min(budget / 10 * 3),
+    }
 }
 
 /// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
@@ -1978,6 +2011,27 @@ fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
     }
 }
 
+/// What [`targets_room_kept`] keeps of `most` without the flat switch: half
+/// as much again as the targets have held at their most (`peak`), and at
+/// least 256 MiB, never more than `most`.
+///
+/// The flat 3,072 MB is only ever given back once the targets hold half of
+/// it, which the runtime's own targets of a 720p world (the SeriesS and
+/// SeriesX2 profiles) never do: measured on an 8 GB card (RTX 4060 Laptop,
+/// 2026-11-27) the targets held 390 MB, so 2,675 MB stayed reserved for
+/// them for the whole run, and the texture queue weighed 6,182 MB against a
+/// line of 6,181 MB with the card 41 % used ("no room, new textures wait"):
+/// the skin textures of passers-by and the coffee shop's waitress were never
+/// uploaded (black faces, the phone's screen empty) until the reserve was
+/// cut by hand. Sized by the peak, the same run keeps 195 MB, and the
+/// targets of a 1440p world (peak 2.9 GB) still get what they had.
+#[cfg(any(windows, test))]
+fn targets_kept_from_peak(most: u64, targets: u64, peak: u64) -> u64 {
+    /// Room for targets to grow into while they are still being made.
+    const LEAST: u64 = 256 << 20;
+    peak.saturating_add(peak / 2).max(LEAST).min(most).saturating_sub(targets)
+}
+
 /// What [`room`] weighs now, in MB, for the log: the card's budget, its
 /// use, the free part of the texture blocks, what is kept for card copies
 /// of title buffers and for render targets, and the line. `None` without
@@ -1995,7 +2049,7 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 6]> {
             used,
             crate::pool::texture_room(),
             crate::shadow::card_room_kept(),
-            targets_room_kept(),
+            targets_room_kept(budget),
             room_line(budget),
         ]
         .map(|bytes| bytes >> 20),
@@ -2328,14 +2382,22 @@ pub(crate) fn let_go_idle() {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
-    let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
-            crate::host::vram_keep_below(budget, used, room_line(budget))
-        }
-        _ => (crate::host::vram_idle_ms(memory), u64::MAX),
+    // The card's rule keeps idle copies for ten minutes while the card has
+    // room. When the PC's own commit is the limit, only copies for title
+    // memory that is no longer mapped are taken, after 5 s (1 s under
+    // 8 GiB): a mapped, hot texture keeps the full cache.
+    let host_idle = crate::residency::host_texture_idle_ms();
+    let (idle_ms, most) = match host_idle {
+        Some(ms) => (ms, u64::MAX),
+        None => match memory {
+            Some([budget, used, ..]) if keep => {
+                let used = used.saturating_sub(crate::pool::texture_room())
+                    + crate::shadow::card_room_kept()
+                    + targets_room_kept(budget);
+                crate::host::vram_keep_below(budget, used, room_line(budget))
+            }
+            _ => (crate::host::vram_idle_ms(memory), u64::MAX),
+        },
     };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
@@ -2363,7 +2425,7 @@ pub(crate) fn let_go_idle() {
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
     let part = if most != u64::MAX {
         0
-    } else if whole || idle_ms < 60_000 {
+    } else if whole || (idle_ms < 60_000 && host_idle.is_none()) {
         usize::MAX
     } else {
         PART
@@ -2386,6 +2448,21 @@ pub(crate) fn let_go_idle() {
         let used = r.host.used.load(Relaxed);
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
+        }
+        if host_idle.is_some() {
+            // All of the placed texture's range, not just its first page:
+            // a smaller-but-mapped part would be lost with the copy. With
+            // neither end committed this is two queries and no walk
+            // (`texture::mapped_bytes`); a mapped first page answers at
+            // once. Portions mapped between the ends make it skip.
+            let unmapped = r.host.placed.load(Relaxed)
+                && footprint(&r.desc).is_some_and(|f| {
+                    f.size > 0 && crate::texture::mapped_bytes(r.data().cast_const(), f.size as usize) == 0
+                });
+            if !unmapped {
+                // Mapped, hot: the card's rule still decides when it may go.
+                continue;
+            }
         }
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
@@ -2418,6 +2495,10 @@ pub(crate) fn let_go_idle() {
             bytes += host.bytes;
             if first.is_none() {
                 first = Some(at);
+            }
+            if host_idle.is_some() {
+                HOST_PRESSURE[0].fetch_add(1, Relaxed);
+                HOST_PRESSURE[1].fetch_add(host.bytes, Relaxed);
             }
             crate::host::retire(host);
         }
@@ -2684,6 +2765,19 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
 /// longest one's.
 #[cfg(windows)]
 pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Host copies the sweep let go because the PC's memory was tight, and their
+/// bytes, since the start.
+#[cfg(windows)]
+static HOST_PRESSURE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn host_pressure_reclaimed() -> [u64; 2] {
+    [
+        HOST_PRESSURE[0].load(std::sync::atomic::Ordering::Relaxed),
+        HOST_PRESSURE[1].load(std::sync::atomic::Ordering::Relaxed),
+    ]
+}
+
 
 /// For the memory line: the host copies the sweep never lets go
 /// ([`let_go_idle`] takes only copies of textures the title fills that the
@@ -5227,6 +5321,19 @@ float4 lit() : SV_Target { return 1.0; }
         // `VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS=0`: kept as before.
         assert_eq!(targets_kept(most, 2432 * MIB, 600_000, 0), 640 * MIB);
 
+        // The most kept: 3,072 MiB on big cards, three tenths of an 8 GB
+        // card's budget, and what the switch says whatever the card.
+        const GIB: u64 = 1 << 30;
+        assert_eq!(targets_most(None, 0), most);
+        assert_eq!(targets_most(None, 10_600 * MIB), most);
+        assert_eq!(targets_most(None, 15 * GIB), most);
+        assert_eq!(targets_most(None, 7_256 * MIB), 7_256 * MIB / 10 * 3);
+        assert!((2_100 * MIB..2_200 * MIB).contains(&targets_most(None, 7_256 * MIB)));
+        assert!((1_450 * MIB..1_500 * MIB).contains(&targets_most(None, 4_923 * MIB)));
+        assert_eq!(targets_most(Some(1536 * MIB), 7 * GIB), 1536 * MIB);
+        assert_eq!(targets_most(Some(0), 7 * GIB), 0);
+        assert_eq!(targets_most(Some(3072 * MIB), 5 * GIB), most);
+
         // Growth of 64 MiB restarts the clock; less does not.
         assert_eq!(targets_seen(2000 * MIB, 1_000, 2050 * MIB, 9_000), (2000 * MIB, 1_000));
         assert_eq!(targets_seen(2000 * MIB, 1_000, 2064 * MIB, 9_000), (2064 * MIB, 9_000));
@@ -5235,6 +5342,25 @@ float4 lit() : SV_Target { return 1.0; }
         let (last, since) = targets_seen(2400 * MIB, 1_000, 1000 * MIB, 9_000);
         assert_eq!((last, since), (1000 * MIB, 1_000));
         assert_eq!(targets_seen(last, since, 2400 * MIB, 30_000), (2400 * MIB, 30_000));
+    }
+
+    /// The room kept for render targets follows the most they have held,
+    /// not a flat 3,072 MB.
+    #[test]
+    fn room_for_targets_follows_their_peak() {
+        const MIB: u64 = 1 << 20;
+        let most = 3072 * MIB;
+        // The SeriesS profile on an 8 GB card: the targets stay at 390 MB,
+        // and 195 MB is kept where the flat reserve kept 2,682 MB.
+        assert_eq!(targets_kept_from_peak(most, 390 * MIB, 390 * MIB), 195 * MIB);
+        // A world's first frames: half as much again as their peak so far.
+        assert_eq!(targets_kept_from_peak(most, 650 * MIB, 650 * MIB), 325 * MIB);
+        // 1440p: the peak passes what the switch allows; never more than it.
+        assert_eq!(targets_kept_from_peak(most, 2900 * MIB, 2900 * MIB), 172 * MIB);
+        // A scene's targets given back: the peak still holds what they may want.
+        assert_eq!(targets_kept_from_peak(most, 0, 2900 * MIB), most);
+        // Nothing made yet: at least 256 MiB.
+        assert_eq!(targets_kept_from_peak(most, 0, 0), 256 * MIB);
     }
 
     /// A placed texture viewed from a later level has a host copy of that

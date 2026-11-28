@@ -2,7 +2,9 @@
 //! (host slots 0-3) and, in the slots XInput leaves empty, from HID
 //! ([`playstation`]: DualShock 4, DualSense, DualSense Edge); while none is
 //! connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
+//! stand-in gamepad ([`stand`]: same keys as before, but the axes and
+//! triggers ramp, and the captured mouse turns the right stick). The keyboard
+//! is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect.
 #![allow(non_snake_case)]
@@ -27,6 +29,7 @@ use crate::{HleExport, HleModule};
 // PS4 pads (DualShock 4) and rumble from FrancescoGelosoEterea/VIscosity (d8db7a0).
 #[cfg(any(windows, test))]
 mod playstation;
+mod stand;
 
 /// Stops the motors of the PlayStation pads read over HID, before the
 /// process ends (XInput pads stop by themselves when it does).
@@ -79,27 +82,6 @@ const DEVICES: usize = PADS + 3;
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
-
-/// The keyboard's stand-in gamepad (key, button); README lists it.
-/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C. The letters are
-/// where a US keyboard has them ([`pad_key`]): the same keys under the
-/// fingers on every layout (Z/Q/S/D on AZERTY).
-const FALLBACK_BUTTONS: [(u8, u32); 14] = [
-    (0x1B, MENU), // Esc
-    (0x09, VIEW), // Tab
-    (0x0D, A),    // Enter
-    (0x08, B),    // Backspace
-    (b'X', X),
-    (b'Y', Y),
-    (0x26, UP), // arrows
-    (0x28, DOWN),
-    (0x25, LEFT),
-    (0x27, RIGHT),
-    (b'Q', LEFT_SHOULDER),
-    (b'E', RIGHT_SHOULDER),
-    (b'F', LEFT_STICK),
-    (b'H', RIGHT_STICK),
-];
 
 /// Where the stand-in pad's letters are on the keyboard: scan code (set 1)
 /// and the letter a US layout prints there.
@@ -206,28 +188,6 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
-}
-
-fn fallback(keys: &[KeyState]) -> PadState {
-    let on = |vk: u8| {
-        if keys.iter().any(|k| pad_key(k) == vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
-    PadState {
-        buttons: FALLBACK_BUTTONS
-            .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
-            .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
-    }
 }
 
 /// Two pads as one: buttons of both, and of each axis and trigger the one
@@ -442,6 +402,8 @@ struct Slot {
 
 struct State {
     slots: [Slot; DEVICES],
+    /// The keyboard's stand-in pad, which remembers how far it got.
+    stand: stand::Stand,
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
     pending: Vec<Event>,
@@ -474,9 +436,22 @@ unsafe impl Sync for Hub {}
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
+/// Test-only offset, so a test can walk the clock forward and see the
+/// stand-in pad's ramps finish instead of sleeping for them.
+#[cfg(test)]
+static ADVANCED: AtomicU64 = AtomicU64::new(0);
+
 /// Microseconds, the clock of every timestamp we hand out.
 fn now() -> u64 {
-    START.elapsed().as_micros() as u64
+    let started = START.elapsed().as_micros() as u64;
+    #[cfg(test)]
+    let started = started + ADVANCED.load(Ordering::Relaxed);
+    started
+}
+
+#[cfg(test)]
+fn advance(ms: u64) {
+    ADVANCED.fetch_add(ms * 1000, Ordering::Relaxed);
 }
 
 impl Hub {
@@ -491,6 +466,7 @@ impl Hub {
             one_pad,
             state: Mutex::new(State {
                 slots: Default::default(),
+                stand: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
@@ -582,17 +558,20 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
+        // With a real pad in hand the mouse belongs to it: the stand-in pad
+        // only aims the mouse when it is the aim.
+        let any_pad = pads.iter().any(Option::is_some);
+        let stand = self.stand.pad(&keys, mouse, !any_pad, now);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(stand, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
         }
-        let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then_some(Value::Pad(stand));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1339,7 +1318,7 @@ mod host {
             // to the pad (the title's start screen) saw nothing.
             if slot == 0 {
                 for vk in scripted() {
-                    if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
+                    if let Some(button) = super::stand::setup().button(vk) {
                         pad.buttons |= button;
                     }
                 }
@@ -1369,7 +1348,7 @@ mod host {
                 .map(|(i, vk)| KeyState {
                     // A scripted letter is the stand-in pad's key of that
                     // name, where a US layout has it (`pad_key`).
-                    scan_code: Some(vk).filter(|_| i < scripted_keys).and_then(super::letter_position).unwrap_or_else(|| {
+                    scan_code: (i < scripted_keys).then_some(vk).and_then(super::letter_position).unwrap_or_else(|| {
                         // SAFETY: plain query.
                         unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) }
                     }),
@@ -1842,6 +1821,9 @@ mod tests {
 
         let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(b'C')];
         host.lock().unwrap().keys = keys.clone();
+        // The stand-in pad ramps toward the keys: give it the time it asks
+        // for (`VICTORY_PAD_RAMP_MS`), as a title polling at 125 Hz would.
+        advance(200);
         hub.poll();
         let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
         let count = slot::<extern "system" fn(*const Reading) -> u32, _>(r, 0x70);
@@ -1871,19 +1853,34 @@ mod tests {
 
     #[test]
     fn the_stand_in_pad_reads_letters_by_their_place() {
-        // An AZERTY keyboard: the key above S is marked Z, the one left of S is Q.
+        use super::stand::Stand;
+        // Held long enough for the ramp (`VICTORY_PAD_RAMP_MS`) to reach the end.
+        let held = |keys: &[KeyState]| {
+            let mut stand = Stand::default();
+            let mut at = 0;
+            let mut pad = PadState::default();
+            for _ in 0..40 {
+                at += 8_000;
+                pad = stand.pad(keys, None, false, at);
+            }
+            pad
+        };
         let at = |scan_code, virtual_key| KeyState { scan_code, virtual_key, ..Default::default() };
-        let pad = fallback(&[at(0x11, b'Z'), at(0x1E, b'Q')]);
-        assert_eq!((pad.left_x, pad.left_y, pad.left_trigger), (-1.0, 1.0, 0.0));
+        // An AZERTY keyboard: the key above S is marked Z, the one left of S is Q. Both axes at
+        // once are a diagonal, which the pad pulls back to the stick's reach.
+        let pad = held(&[at(0x11, b'Z'), at(0x1E, b'Q')]);
+        let d = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((pad.left_x + d).abs() < 1e-6 && (pad.left_y - d).abs() < 1e-6);
+        assert_eq!(pad.left_trigger, 0.0);
         // Its key marked W is in the bottom row, where the left trigger is; the one marked A is
         // the left shoulder's.
-        let pad = fallback(&[at(0x2C, b'W'), at(0x10, b'A')]);
+        let pad = held(&[at(0x2C, b'W'), at(0x10, b'A')]);
         assert_eq!((pad.left_x, pad.left_y, pad.left_trigger), (0.0, 0.0, 1.0));
         assert_eq!(pad.buttons, LEFT_SHOULDER);
         // A letter in none of the pad's places presses nothing (Dvorak's S, right of L).
-        assert_eq!(fallback(&[at(0x27, b'S')]), PadState::default());
+        assert_eq!(held(&[at(0x27, b'S')]), PadState::default());
         // Keys that are no letters are the same on every layout.
-        assert_eq!(fallback(&[at(0x1C, 0x0D)]).buttons, A);
+        assert_eq!(held(&[at(0x1C, 0x0D)]).buttons, A);
     }
 
     #[test]
@@ -1897,6 +1894,7 @@ mod tests {
             _ => unreachable!(),
         };
         host.lock().unwrap().keys = vec![key(b'D')];
+        advance(200);
         hub.poll();
         assert_eq!(pad(hub).left_x, 1.0);
         // A pad is switched on, in any slot: its input arrives, beside the
@@ -1911,6 +1909,7 @@ mod tests {
         // And off again.
         host.lock().unwrap().pads[2] = None;
         host.lock().unwrap().keys.clear();
+        advance(200);
         hub.poll();
         assert_eq!(pad(hub), PadState::default());
         assert_eq!(log.lock().unwrap().len(), 1);

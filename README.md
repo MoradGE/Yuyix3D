@@ -1,18 +1,40 @@
-# VIctory on NVIDIA
+# VIctory on NVIDIA — Azter fork
 
-> **Reporting a problem?** Please attach **both** logs from the run that went
-> wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
-> bar of File Explorer to get there.
->
-> 1. **The play log**, in `%LOCALAPPDATA%\victory\logs\`: the newest
->    `victory-nvidia-play-<date>-<time>-<number>.log` (from `victory.exe`) or
->    `victory-nvidia-<date>-<time>.log` (from the script launcher). The window
->    shows its path at the start, on the line `Log: ...`.
-> 2. **The crash log**: `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log`, and,
->    if there is one from that run, the newest `victory-<date>-<time>-<number>.crash.log`
->    in `%LOCALAPPDATA%\VIctory\data\7952987A\temp\`.
->
-> Also say which GPU, Windows version (10 or 11) and release you used.
+A fork of **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**, which in turn
+is a fork of [foxhound](https://github.com/readmet3xt-lab/foxhound) and of
+[VIctory](https://github.com/Marvisak/VIctory). The layer itself — the loader, the Direct3D 12 back end, the
+shader recompiler, the F1 menu, the F3 panel, DLSS/frame generation and the launcher — is all their work.
+All credit for the base goes upstream; this fork only adds the patches listed below.
+
+## This fork: what is different
+
+- **mimalloc** as the game's allocator (upstream measured 24.7 → 26.9 fps on an RTX 4090).
+- **Ray tracing**: the shader caches the page directory of each ray walk (`VICTORY_MEMORY_NEAR`), the BVH
+  builder recycles its fault pages (`VICTORY_RT_FAULT_MB`, 1024 MiB by default) and the ray-tracing resolves
+  get their own queue.
+- **8 GB cards**: the memory kept for render targets follows their peak instead of a flat 3 GB, so face
+  textures are no longer starved (the black faces on the Series S and 720p profiles); `VICTORY_RENDER_720P=1`
+  renders the scene at 720p under a 1440p output.
+- **Memory**: the commit budget counts what the page file can still grow by (no false "host memory
+  pressure"); `VICTORY_KEEP_RAM_GB=<n>` pins a minimum working set, and a texture block no longer waits on
+  the pool's lock.
+- **Frame generation**: re-arms itself when it gets stuck showing one frame a present
+  (`VICTORY_FRAMEGEN_REARM`, 90 presents); Reflex is only on while frame generation is on.
+- **Picture**: NaN/Inf scrub in the light estimate (the rectangular light blocks), the `SDWA` operand bug, a
+  pipeline hash for faces, and DLAA falling back to Quality where the scene does not fit, instead of the
+  fatal error at load.
+
+**Build** (from this folder; needs [Rust](https://rustup.rs) and the Visual Studio Build Tools with
+"Desktop development with C++", which also compiles mimalloc's C):
+
+```bash
+cargo build --locked --release -p victory
+```
+
+The binary is `target\release\victory.exe`. It is self-contained: copy it next to `game_scarlett_master.exe`
+in your dump, or keep it here with `victory.toml`'s `game_dir` pointing at the dump. Checks:
+`cargo check --workspace --all-targets`, `cargo test -p victory-gpu --lib`,
+`cargo test -p victory-shader --lib`.
 
 ## Frame generation: what your card supports
 
@@ -365,8 +387,11 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 
 A tree of other people's work with a little on top; the history is kept.
 
+- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**:
+  the NVIDIA fork this one is built on — the F1 menu, the F3 panel, the water light
+  switch, frame generation, the launcher and its measurements.
 - **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by
-  readmet3xt-lab: the base of this fork since 2026-11-26, and through it:
+  readmet3xt-lab: the base of that fork since 2026-11-26, and through it:
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
   contributors: the loader, the runtime services, the Direct3D 12 back end and
   the shader recompiler.

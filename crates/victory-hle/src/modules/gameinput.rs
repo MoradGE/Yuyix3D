@@ -2,9 +2,7 @@
 //! (host slots 0-3) and, in the slots XInput leaves empty, from HID
 //! ([`playstation`]: DualShock 4, DualSense, DualSense Edge); while none is
 //! connected, the keyboard drives one
-//! stand-in gamepad ([`stand`]: same keys as before, but the axes and
-//! triggers ramp, and the captured mouse turns the right stick). The keyboard
-//! is a device of its own
+//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect.
 #![allow(non_snake_case)]
@@ -29,7 +27,6 @@ use crate::{HleExport, HleModule};
 // PS4 pads (DualShock 4) and rumble from FrancescoGelosoEterea/VIscosity (d8db7a0).
 #[cfg(any(windows, test))]
 mod playstation;
-mod stand;
 
 /// Stops the motors of the PlayStation pads read over HID, before the
 /// process ends (XInput pads stop by themselves when it does).
@@ -72,6 +69,10 @@ const RIGHT_SHOULDER: u32 = 0x800;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
+#[cfg(windows)]
+#[path = "mnk.rs"]
+pub(super) mod mnk;
+
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
 const PADS: usize = 4;
 const FALLBACK: usize = PADS;
@@ -82,6 +83,27 @@ const DEVICES: usize = PADS + 3;
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
+
+/// The keyboard's stand-in gamepad (key, button); README lists it.
+/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C. The letters are
+/// where a US keyboard has them ([`pad_key`]): the same keys under the
+/// fingers on every layout (Z/Q/S/D on AZERTY).
+const FALLBACK_BUTTONS: [(u8, u32); 14] = [
+    (0x1B, MENU), // Esc
+    (0x09, VIEW), // Tab
+    (0x0D, A),    // Enter
+    (0x08, B),    // Backspace
+    (b'X', X),
+    (b'Y', Y),
+    (0x26, UP), // arrows
+    (0x28, DOWN),
+    (0x25, LEFT),
+    (0x27, RIGHT),
+    (b'Q', LEFT_SHOULDER),
+    (b'E', RIGHT_SHOULDER),
+    (b'F', LEFT_STICK),
+    (b'H', RIGHT_STICK),
+];
 
 /// Where the stand-in pad's letters are on the keyboard: scan code (set 1)
 /// and the letter a US layout prints there.
@@ -188,6 +210,32 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+}
+
+fn fallback(keys: &[KeyState]) -> PadState {
+    #[cfg(windows)]
+    if let Some(state) = mnk::sample() {
+        return state;
+    }
+    let on = |vk: u8| {
+        if keys.iter().any(|k| pad_key(k) == vk) {
+            1.0
+        } else {
+            0.0
+        }
+    };
+    PadState {
+        buttons: FALLBACK_BUTTONS
+            .iter()
+            .filter(|(vk, _)| on(*vk) != 0.0)
+            .fold(0, |all, (_, bit)| all | bit),
+        left_trigger: on(b'Z'),
+        right_trigger: on(b'C'),
+        left_x: on(b'D') - on(b'A'),
+        left_y: on(b'W') - on(b'S'),
+        right_x: on(b'L') - on(b'J'),
+        right_y: on(b'I') - on(b'K'),
+    }
 }
 
 /// Two pads as one: buttons of both, and of each axis and trigger the one
@@ -402,8 +450,6 @@ struct Slot {
 
 struct State {
     slots: [Slot; DEVICES],
-    /// The keyboard's stand-in pad, which remembers how far it got.
-    stand: stand::Stand,
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
     pending: Vec<Event>,
@@ -436,22 +482,9 @@ unsafe impl Sync for Hub {}
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-/// Test-only offset, so a test can walk the clock forward and see the
-/// stand-in pad's ramps finish instead of sleeping for them.
-#[cfg(test)]
-static ADVANCED: AtomicU64 = AtomicU64::new(0);
-
 /// Microseconds, the clock of every timestamp we hand out.
 fn now() -> u64 {
-    let started = START.elapsed().as_micros() as u64;
-    #[cfg(test)]
-    let started = started + ADVANCED.load(Ordering::Relaxed);
-    started
-}
-
-#[cfg(test)]
-fn advance(ms: u64) {
-    ADVANCED.fetch_add(ms * 1000, Ordering::Relaxed);
+    START.elapsed().as_micros() as u64
 }
 
 impl Hub {
@@ -466,7 +499,6 @@ impl Hub {
             one_pad,
             state: Mutex::new(State {
                 slots: Default::default(),
-                stand: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
@@ -558,20 +590,17 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
-        // With a real pad in hand the mouse belongs to it: the stand-in pad
-        // only aims the mouse when it is the aim.
-        let any_pad = pads.iter().any(Option::is_some);
-        let stand = self.stand.pad(&keys, mouse, !any_pad, now);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(stand, merged);
+            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
         }
+        let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then_some(Value::Pad(stand));
+        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1226,6 +1255,39 @@ mod host {
     /// Asking XInput about an empty slot is slow; look again this often.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
 
+    type GetState = unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32;
+    type SetState = unsafe extern "system" fn(u32, *const XINPUT_VIBRATION) -> u32;
+
+    fn gameinput_shim() -> Option<(GetState, SetState)> {
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        static API: std::sync::OnceLock<Option<(GetState, SetState)>> = std::sync::OnceLock::new();
+        *API.get_or_init(|| {
+            if !std::env::var_os("VICTORY_GAMEPAD_SHIM").is_some_and(|v| v == "1") {
+                return None;
+            }
+            // Load only the installed GameInput DLL. Keep it loaded for the
+            // lifetime of the cached, ABI-compatible XInput function pointers.
+            unsafe {
+                let module = LoadLibraryW(windows_sys::w!(r"C:\Program Files\Microsoft GameInput\x64\XInput1_3.dll"));
+                if module.is_null() {
+                    return None;
+                }
+                match (GetProcAddress(module, c"XInputGetState".as_ptr().cast()),
+                       GetProcAddress(module, c"XInputSetState".as_ptr().cast())) {
+                    (Some(get), Some(set)) => Some((
+                        std::mem::transmute::<unsafe extern "system" fn() -> isize, GetState>(get),
+                        std::mem::transmute::<unsafe extern "system" fn() -> isize, SetState>(set),
+                    )),
+                    _ => {
+                        FreeLibrary(module);
+                        None
+                    }
+                }
+            }
+        })
+    }
+
     const BUTTONS: [(u16, u32); 14] = [
         (XINPUT_GAMEPAD_START, MENU),
         (XINPUT_GAMEPAD_BACK, VIEW),
@@ -1263,6 +1325,7 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        shim_slots: [bool; PADS],
         mouse: MouseState,
         /// The input snapshot for this poll and the HID connection owning each slot.
         pads: [Option<PadState>; PADS],
@@ -1271,12 +1334,46 @@ mod host {
 
     impl Host {
         fn xinput(&mut self, slot: usize) -> Option<PadState> {
+            if super::mnk::enabled() {
+                return None;
+            }
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }
             let mut state = XINPUT_STATE::default();
             // SAFETY: room for the state.
-            if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
+            let through_shim = gameinput_shim()
+                .is_some_and(|(get, _)| unsafe { get(slot as u32, &mut state) } == 0);
+            self.shim_slots[slot] = through_shim;
+            // `VICTORY_GAMEPAD_LOG=1`: say which path answered each slot, once per slot, so a pad
+            // that does not work can be told apart from a pad that is not there. GameInput's own
+            // XInput says 1167 for every slot when the system one does not see the pad at all.
+            if std::env::var_os("VICTORY_GAMEPAD_LOG").is_some_and(|v| v == "1") {
+                use std::sync::atomic::{AtomicU8, Ordering};
+                static SAID: AtomicU8 = AtomicU8::new(0);
+                if SAID.load(Ordering::Relaxed) & (1 << slot) == 0 {
+                    let system = unsafe { XInputGetState(slot as u32, &mut state) };
+                    SAID.fetch_or(1 << slot, Ordering::Relaxed);
+                    if through_shim || system == 0 {
+                        tracing::info!(
+                            slot,
+                            through = if through_shim { "Microsoft GameInput's XInput" } else { "the system XInput" },
+                            buttons = format_args!("{:#x}", state.Gamepad.wButtons),
+                            left_x = state.Gamepad.sThumbLX,
+                            right_x = state.Gamepad.sThumbRX,
+                            "VICTORY_GAMEPAD_LOG: a pad answered this slot"
+                        );
+                    } else {
+                        tracing::info!(
+                            slot,
+                            system = system,
+                            gameinput = "no pad in this slot either",
+                            "VICTORY_GAMEPAD_LOG: no pad answered this slot"
+                        );
+                    }
+                }
+            }
+            if !self.shim_slots[slot] && unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
                 return None;
             }
@@ -1318,7 +1415,7 @@ mod host {
             // to the pad (the title's start screen) saw nothing.
             if slot == 0 {
                 for vk in scripted() {
-                    if let Some(button) = super::stand::setup().button(vk) {
+                    if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
                         pad.buttons |= button;
                     }
                 }
@@ -1371,7 +1468,13 @@ mod host {
                 wRightMotorSpeed: high,
             };
             // SAFETY: a valid vibration; an empty slot just fails.
-            unsafe { XInputSetState(slot as u32, &speeds) };
+            unsafe {
+                if self.shim_slots[slot] && let Some((_, set)) = gameinput_shim() {
+                    set(slot as u32, &speeds);
+                } else {
+                    XInputSetState(slot as u32, &speeds);
+                }
+            }
         }
     }
 
@@ -1821,9 +1924,6 @@ mod tests {
 
         let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(b'C')];
         host.lock().unwrap().keys = keys.clone();
-        // The stand-in pad ramps toward the keys: give it the time it asks
-        // for (`VICTORY_PAD_RAMP_MS`), as a title polling at 125 Hz would.
-        advance(200);
         hub.poll();
         let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
         let count = slot::<extern "system" fn(*const Reading) -> u32, _>(r, 0x70);
@@ -1853,34 +1953,19 @@ mod tests {
 
     #[test]
     fn the_stand_in_pad_reads_letters_by_their_place() {
-        use super::stand::Stand;
-        // Held long enough for the ramp (`VICTORY_PAD_RAMP_MS`) to reach the end.
-        let held = |keys: &[KeyState]| {
-            let mut stand = Stand::default();
-            let mut at = 0;
-            let mut pad = PadState::default();
-            for _ in 0..40 {
-                at += 8_000;
-                pad = stand.pad(keys, None, false, at);
-            }
-            pad
-        };
+        // An AZERTY keyboard: the key above S is marked Z, the one left of S is Q.
         let at = |scan_code, virtual_key| KeyState { scan_code, virtual_key, ..Default::default() };
-        // An AZERTY keyboard: the key above S is marked Z, the one left of S is Q. Both axes at
-        // once are a diagonal, which the pad pulls back to the stick's reach.
-        let pad = held(&[at(0x11, b'Z'), at(0x1E, b'Q')]);
-        let d = std::f32::consts::FRAC_1_SQRT_2;
-        assert!((pad.left_x + d).abs() < 1e-6 && (pad.left_y - d).abs() < 1e-6);
-        assert_eq!(pad.left_trigger, 0.0);
+        let pad = fallback(&[at(0x11, b'Z'), at(0x1E, b'Q')]);
+        assert_eq!((pad.left_x, pad.left_y, pad.left_trigger), (-1.0, 1.0, 0.0));
         // Its key marked W is in the bottom row, where the left trigger is; the one marked A is
         // the left shoulder's.
-        let pad = held(&[at(0x2C, b'W'), at(0x10, b'A')]);
+        let pad = fallback(&[at(0x2C, b'W'), at(0x10, b'A')]);
         assert_eq!((pad.left_x, pad.left_y, pad.left_trigger), (0.0, 0.0, 1.0));
         assert_eq!(pad.buttons, LEFT_SHOULDER);
         // A letter in none of the pad's places presses nothing (Dvorak's S, right of L).
-        assert_eq!(held(&[at(0x27, b'S')]), PadState::default());
+        assert_eq!(fallback(&[at(0x27, b'S')]), PadState::default());
         // Keys that are no letters are the same on every layout.
-        assert_eq!(held(&[at(0x1C, 0x0D)]).buttons, A);
+        assert_eq!(fallback(&[at(0x1C, 0x0D)]).buttons, A);
     }
 
     #[test]
@@ -1894,7 +1979,6 @@ mod tests {
             _ => unreachable!(),
         };
         host.lock().unwrap().keys = vec![key(b'D')];
-        advance(200);
         hub.poll();
         assert_eq!(pad(hub).left_x, 1.0);
         // A pad is switched on, in any slot: its input arrives, beside the
@@ -1909,7 +1993,6 @@ mod tests {
         // And off again.
         host.lock().unwrap().pads[2] = None;
         host.lock().unwrap().keys.clear();
-        advance(200);
         hub.poll();
         assert_eq!(pad(hub), PadState::default());
         assert_eq!(log.lock().unwrap().len(), 1);

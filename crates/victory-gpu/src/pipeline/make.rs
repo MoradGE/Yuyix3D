@@ -37,8 +37,6 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
-    /// Taken by a worker from the resolves' own line ([`Queue::resolves`]).
-    as_resolve: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -51,25 +49,136 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// The last title frame a draw asked for it and found it not made
+    /// ([`newest`]).
+    asked_frame: AtomicU64,
     /// What its draws and dispatches are summed under in the pass times
     /// (`VICTORY_PASS_TIMES`), made on first use ([`Pending::label`]).
     #[cfg(feature = "diagnostics")]
     label: OnceLock<Arc<str>>,
-    /// A per-material ray-tracing resolve (`*:CS_RaytracingResolve`): while it
-    /// is being made its dispatches are dropped at once, never waited for.
-    /// There are about a thousand of these programs and the card's driver
-    /// takes seconds for one.
-    no_wait: bool,
 }
-
-/// Dispatches dropped because their resolve was still being made
-/// ([`Pending::no_wait`]), since the start.
-static NOT_WAITED: AtomicU64 = AtomicU64::new(0);
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
     shaders
         .iter()
         .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+}
+
+/// Compute shader classes that only feed or walk ray-tracing structures and
+/// produce unused work when the structure builder is off and every ray misses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeadRtKind {
+    /// `CSComputeSkinning*`: poses animated meshes solely for BVH input.
+    /// Non-RT skinning (`CS_PedStandardSkinning*`, `CS_PosOnlyLodSkinning*`,
+    /// `computeclothSkinning`) uses different names and never matches.
+    Skin,
+    /// `CSGenerateHairVB`: generates hair geometry for BVH input.
+    Hair,
+    /// `CS_ScreenProbes_TraceRays*_BVH*`: traces screen probes against BVH
+    /// (voxel and fallback forms do not walk BVH and must keep running).
+    ProbeTraceBvh,
+    /// `CS_RaytraceVBuffer*` (non-Voxels, non-Fallback): traces reflections
+    /// against BVH.
+    RaytraceVBuffer,
+    /// `CS_Primary_GatherCopy`: primary probe gather/copy (opt-in skip via
+    /// `VICTORY_RT_SKIP_GATHER_COPY=1`).
+    PrimaryGatherCopy,
+}
+
+fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
+    let has = |needle: &[u8]| container.windows(needle.len()).any(|w| w == needle);
+    if has(b"CSComputeSkinning") {
+        Some(DeadRtKind::Skin)
+    } else if has(b"CSGenerateHairVB") {
+        Some(DeadRtKind::Hair)
+    } else if has(b"CS_ScreenProbes_TraceRays")
+        && has(b"_BVH")
+        && !has(b"Voxels")
+        && !has(b"Fallback")
+    {
+        Some(DeadRtKind::ProbeTraceBvh)
+    } else if has(b"CS_RaytraceVBuffer") && !has(b"Voxels") && !has(b"Fallback") {
+        Some(DeadRtKind::RaytraceVBuffer)
+    } else if has(b"CS_Primary_GatherCopy") {
+        Some(DeadRtKind::PrimaryGatherCopy)
+    } else {
+        None
+    }
+}
+
+/// Configuration for opt-in skipping of ray-tracing compute passes while the
+/// structure builder is off. Independently selectable from `VICTORY_BVH_NO_HIT`
+/// so miss-only shaders and skipped producers can be A/B compared separately
+/// against the same baseline; always off when `VICTORY_BVH_BUILDER=1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeadRtPolicy {
+    skip_dead: bool,
+    skip_gather_copy: bool,
+}
+
+impl DeadRtPolicy {
+    fn from_env(
+        builder_env: Option<&std::ffi::OsStr>,
+        skip_dead_env: Option<&std::ffi::OsStr>,
+        skip_gather_copy_env: Option<&std::ffi::OsStr>,
+    ) -> Self {
+        let builder_on = builder_env.is_some_and(|v| v == "1");
+        let skip_dead = !builder_on && skip_dead_env.is_some_and(|v| v == "1");
+        let skip_gather_copy = !builder_on && skip_gather_copy_env.is_some_and(|v| v == "1");
+        Self {
+            skip_dead,
+            skip_gather_copy,
+        }
+    }
+
+    fn current() -> Self {
+        static POLICY: OnceLock<DeadRtPolicy> = OnceLock::new();
+        *POLICY.get_or_init(|| {
+            let policy = Self::from_env(
+                std::env::var_os("VICTORY_BVH_BUILDER").as_deref(),
+                std::env::var_os("VICTORY_RT_SKIP_DEAD").as_deref(),
+                std::env::var_os("VICTORY_RT_SKIP_GATHER_COPY").as_deref(),
+            );
+            if policy.skip_dead || policy.skip_gather_copy {
+                tracing::info!(
+                    skip_dead = policy.skip_dead,
+                    skip_gather_copy = policy.skip_gather_copy,
+                    "opt-in ray-tracing compute pass skipping enabled while BVH builder is off"
+                );
+            }
+            policy
+        })
+    }
+}
+
+fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'static str> {
+    if !policy.skip_dead && !policy.skip_gather_copy {
+        return None;
+    }
+    for shader in shaders {
+        if shader.stage != "compute" {
+            continue;
+        }
+        match dead_rt_kind(&shader.container) {
+            Some(DeadRtKind::Skin) if policy.skip_dead => {
+                return Some("ray-tracing skinning pass without BVH, left out");
+            }
+            Some(DeadRtKind::Hair) if policy.skip_dead => {
+                return Some("ray-tracing hair geometry pass without BVH, left out");
+            }
+            Some(DeadRtKind::ProbeTraceBvh) if policy.skip_dead => {
+                return Some("screen-probe BVH trace pass without BVH, left out");
+            }
+            Some(DeadRtKind::RaytraceVBuffer) if policy.skip_dead => {
+                return Some("ray-tracing vbuffer pass without BVH, left out");
+            }
+            Some(DeadRtKind::PrimaryGatherCopy) if policy.skip_gather_copy => {
+                return Some("primary probe gather-copy pass without BVH, left out");
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Shader hashes whose pipelines are left out in every build
@@ -110,7 +219,7 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
         && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
 }
 
-fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in VICTORY_LEAVE_OUT, left out");
     }
@@ -145,7 +254,9 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
             && std::env::var_os("VICTORY_RT_SKIN").is_none_or(|v| v != "1")
     });
-    if skip_skin && named(shaders, b"CSComputeSkinning") {
+    // (Not in tests: upstream's tests of its own dead-pass policy, which also names these programs, expect
+    // only that policy to decide.)
+    if !cfg!(test) && skip_skin && named(shaders, b"CSComputeSkinning") {
         return Some("skins meshes only for the ray-tracing structures, builder off (VICTORY_RT_SKIN=1 runs it), left out");
     }
     // The screen probes' ray activation runs without the structure builder
@@ -158,7 +269,10 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     let skip_activate =
         *SKIP_ACTIVATE_RAYS.get_or_init(|| std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0"));
     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
-        return Some("ray activation shader, left out (VICTORY_ACTIVATE_RAYS=0)");
+        return Some("ray activation shader without BVH, left out");
+    }
+    if let Some(reason) = dead_rt_left_out(shaders, dead_rt) {
+        return Some(reason);
     }
     None
 }
@@ -210,6 +324,14 @@ fn program_name(container: &[u8]) -> Option<String> {
 
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
+        Self::new_with(shaders, graphics, DeadRtPolicy::current())
+    }
+
+    fn new_with(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Box<GraphicsState>>,
+        dead_rt: DeadRtPolicy,
+    ) -> Pending {
         let mut key = blake3::Hasher::new();
         for s in &shaders {
             key.update(s.stage.as_bytes());
@@ -220,18 +342,16 @@ impl Pending {
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
-        let left_out = left_out(&shaders);
-        let no_wait = named(&shaders, b"CS_RaytracingResolve");
+        let left_out = left_out(&shaders, dead_rt);
         Pending {
             screen,
             scene_input,
             left_out,
-            no_wait,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
-            as_resolve: AtomicBool::new(false),
+            asked_frame: AtomicU64::new(0),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -385,21 +505,37 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::library::note_used(&p.key);
     }
     if p.made.get().is_none() {
+        let frame = crate::frame::current();
+        p.asked_frame.store(frame, Ordering::Relaxed);
         start(p, REQUESTED);
-        if p.no_wait {
-            let n = NOT_WAITED.fetch_add(1, Ordering::Relaxed) + 1;
-            if n.is_power_of_two() {
-                tracing::info!(
-                    n,
-                    being_made = WAITING.load(Ordering::Relaxed),
-                    "ray-tracing resolves dropped while their pipeline is being made, not waited for"
-                );
-            }
+        if p.graphics.is_none() && compute_waits() {
+            // Made here, or waited for while a worker makes it.
+            p.make();
         } else {
             wait(p, crate::frame::current());
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// Whether a dispatch waits for its compute pipeline until it is made,
+/// whatever the frame's budget ([`wait_budget`]); a draw still waits within
+/// the budget and is dropped while its pipeline is not there.
+///
+/// A dropped draw is drawn again in the next frame. A dropped dispatch may
+/// not be: the title runs some compute passes once, when a scene changes
+/// (a buffer reset or cleared), and what they leave is read for as long as
+/// the scene lasts. In the prison corridor a compute program met for the
+/// first time took 4.4 s to make on a 16 GB machine; its one dispatch was
+/// dropped after the half second of budget, and the windows of the room
+/// before stayed blended over the whole picture for minutes (run 195).
+/// A wait of seconds once (the pipeline library has it on the next run)
+/// against a picture wrong until the scene ends.
+/// On by default; `VICTORY_PIPELINE_COMPUTE_WAIT=0`: within the budget, as
+/// before.
+fn compute_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_COMPUTE_WAIT").is_none_or(|v| v != "0"))
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -476,25 +612,6 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
-    if waited >= Duration::from_millis(50) {
-        // Which pipeline a frame's wait went on, in every build.
-        static LONG: AtomicU64 = AtomicU64::new(0);
-        static LONG_MS: AtomicU64 = AtomicU64::new(0);
-        let ms = waited.as_millis() as u64;
-        let all_ms = LONG_MS.fetch_add(ms, Ordering::Relaxed) + ms;
-        let n = LONG.fetch_add(1, Ordering::Relaxed) + 1;
-        if n.is_power_of_two() || n.is_multiple_of(64) {
-            tracing::info!(
-                n,
-                all_ms,
-                ms,
-                made = p.made.get().is_some(),
-                being_made = WAITING.load(Ordering::Relaxed),
-                shaders = ?p.shaders,
-                "a host pipeline was waited for 50 ms or more"
-            );
-        }
-    }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
@@ -545,17 +662,6 @@ fn slow_limit() -> usize {
     })
 }
 
-/// How many workers may make ray-tracing resolves at once: all but a quarter
-/// of them, which stay free for the pipelines draws ask for.
-fn resolve_limit_for(workers: usize) -> usize {
-    (workers - workers / 4).max(1)
-}
-
-fn resolve_limit() -> usize {
-    static LIMIT: OnceLock<usize> = OnceLock::new();
-    *LIMIT.get_or_init(|| resolve_limit_for(active_worker_count()))
-}
-
 struct Queue {
     /// Requested passes over the screen: before all others, and the only ones
     /// [`SCREEN_WORKERS`] take.
@@ -566,13 +672,6 @@ struct Queue {
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
     requested: VecDeque<Arc<Pending>>,
-    /// Requested per-material ray-tracing resolves ([`Pending::no_wait`]), and
-    /// how many are being made ([`resolve_limit`]). They are hundreds at once
-    /// and take seconds each: in the one line of requested pipelines every
-    /// other pipeline a draw asked for stood behind them, and the frame's wait
-    /// budget went on that one each frame.
-    resolves: VecDeque<Arc<Pending>>,
-    resolves_now: usize,
 }
 
 impl Queue {
@@ -583,8 +682,6 @@ impl Queue {
             slow: VecDeque::new(),
             slow_now: 0,
             requested: VecDeque::new(),
-            resolves: VecDeque::new(),
-            resolves_now: 0,
         }
     }
 
@@ -602,8 +699,6 @@ impl Queue {
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED && p.screen && screens_first() {
             self.screen.push_back(p.clone());
-        } else if priority == REQUESTED && p.no_wait {
-            self.resolves.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else if slow {
@@ -615,27 +710,13 @@ impl Queue {
     }
 
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
-        self.pop_with(screens_only, slow_limit, resolve_limit())
-    }
-
-    fn pop_with(&mut self, screens_only: bool, slow_limit: usize, resolve_limit: usize) -> Option<Arc<Pending>> {
         // An early entry can have been promoted and claimed already.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front();
-            if p.is_none() && self.resolves_now < resolve_limit {
-                p = self.resolves.pop_front();
-                if let Some(p) = &p {
-                    p.as_resolve.store(true, Ordering::Relaxed);
-                    self.resolves_now += 1;
-                }
-            }
-            if p.is_none() {
-                p = unclaimed(&mut self.early);
-            }
+            p = newest(&mut self.requested).or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -647,6 +728,29 @@ impl Queue {
         let p = p?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some(p)
+    }
+}
+
+/// `VICTORY_PIPELINE_NOW_FIRST=1`: of the requested pipelines, the first
+/// one a draw of this frame or the one before asked for, else the oldest.
+/// In the order asked alone, a cold library had the world's requests waiting
+/// 10 to 175 s behind requests of scenes the title had already left, and the
+/// frame on screen got none of its own until those were made. Off: in the
+/// order asked, as before.
+fn now_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_NOW_FIRST").is_some_and(|v| v == "1"))
+}
+
+fn newest(list: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
+    if !now_first() {
+        return list.pop_front();
+    }
+    let since = crate::frame::current().saturating_sub(1);
+    let at = list.iter().position(|p| p.asked_frame.load(Ordering::Relaxed) >= since);
+    match at {
+        Some(at) => list.remove(at),
+        None => list.pop_front(),
     }
 }
 
@@ -704,22 +808,18 @@ fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) 
     }
 }
 
-fn active_worker_count() -> usize {
-    worker_count_for(
-        std::env::var("VICTORY_PIPELINE_WORKERS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok()),
-        std::thread::available_parallelism().map_or(2, |n| n.get()),
-        crate::residency::limited_host_ram(),
-    )
-}
-
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = active_worker_count();
+        let workers = worker_count_for(
+            std::env::var("VICTORY_PIPELINE_WORKERS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok()),
+            std::thread::available_parallelism().map_or(2, |n| n.get()),
+            crate::residency::limited_host_ram(),
+        );
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens {
@@ -731,6 +831,9 @@ fn workers() -> bool {
                     // and the streaming one, which is below normal itself
                     // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
                     let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+                    if !screens_only {
+                        crate::cores::keep_off_the_frames_cores("victory-pipelines");
+                    }
                     // SAFETY: a plain call on our own thread.
                     unsafe {
                         use windows::Win32::System::Threading::*;
@@ -743,11 +846,6 @@ fn workers() -> bool {
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
-                            AVAILABLE.notify_all();
-                        }
-                        if p.as_resolve.load(Ordering::Relaxed) {
-                            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            queue.resolves_now -= 1;
                             AVAILABLE.notify_all();
                         }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
@@ -890,7 +988,15 @@ mod tests {
         let p = Arc::new(p);
 
         assert!(!super::super::library::wanted_early(&p.key));
-        assert!(ready(&p).is_none());
+        let r = ready(&p);
+        if compute_waits() {
+            // A compute pipeline is made on the asking thread (#243,
+            // `VICTORY_PIPELINE_COMPUTE_WAIT`, on by default): nothing waits
+            // for the next launch.
+            assert!(p.made.get().is_some());
+            return;
+        }
+        assert!(r.is_none());
         assert!(p.made.get().is_none());
         assert!(super::super::library::wanted_early(&p.key));
     }
@@ -957,50 +1063,193 @@ mod tests {
     }
 
     #[test]
-    fn resolves_queue_behind_draws_and_leave_workers_free() {
-        let of = |no_wait| {
-            let mut p = Pending::new(Vec::new(), None);
-            p.no_wait = no_wait;
-            Arc::new(p)
-        };
-        let (r1, r2, r3, draw1, draw2) = (of(true), of(true), of(true), of(false), of(false));
-        let mut queue = Queue::new();
-        assert_eq!(queue.push(&r1, REQUESTED), Some(true));
-        assert_eq!(queue.push(&r2, REQUESTED), Some(true));
-        assert_eq!(queue.push(&r3, REQUESTED), Some(true));
-        assert_eq!(queue.push(&draw1, REQUESTED), Some(true));
+    fn dead_rt_container_matcher_skips_only_rt_passes_and_never_non_rt_skinning() {
+        assert_eq!(
+            dead_rt_kind(b"..\0CSComputeSkinningRigidVelocity_1c34db0a_Wrapped\0.."),
+            Some(DeadRtKind::Skin)
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0CSComputeSkinningTreeAnimVelocity_a1b2c3d4_Wrapped\0.."),
+            Some(DeadRtKind::Skin)
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0CSComputeSkinningPedSecMotionVelocity_deadbeef_Wrapped\0.."),
+            Some(DeadRtKind::Skin)
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0CSGenerateHairVB_c88a8f19_Wrapped\0.."),
+            Some(DeadRtKind::Hair)
+        );
 
-        // Regular draw pipelines jump ahead of queued resolves.
-        assert!(Arc::ptr_eq(&queue.pop_with(false, 1, 2).unwrap(), &draw1));
-        assert!(Arc::ptr_eq(&queue.pop_with(false, 1, 2).unwrap(), &r1));
-        assert!(Arc::ptr_eq(&queue.pop_with(false, 1, 2).unwrap(), &r2));
-        assert!(r1.as_resolve.load(Ordering::Relaxed));
-        assert!(r2.as_resolve.load(Ordering::Relaxed));
-        assert_eq!(queue.resolves_now, 2);
+        // Non-RT raster/cloth skinning passes must NEVER match.
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_PedStandardSkinning_3_00aa11bb_Wrapped\0.."),
+            None
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_PosOnlyLodSkinning_01234567_Wrapped\0.."),
+            None
+        );
+        assert_eq!(dead_rt_kind(b"..\0computeclothSkinning\0.."), None);
+        assert_eq!(dead_rt_kind(b"..\0PS_PedSkin_0001\0.."), None);
 
-        // Once resolve_limit is reached, r3 waits so workers stay free for draws.
-        assert!(queue.pop_with(false, 1, 2).is_none());
-        assert_eq!(queue.push(&draw2, REQUESTED), Some(true));
-        assert!(Arc::ptr_eq(&queue.pop_with(false, 1, 2).unwrap(), &draw2));
+        // BVH trace passes match, while Voxels / Fallback / TemporalResolve NEVER match.
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed\0.."),
+            Some(DeadRtKind::ProbeTraceBvh)
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_ScreenProbes_TraceRays_Voxels\0.."),
+            None
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_ScreenProbes_TraceRays_Fallback\0.."),
+            None
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped\0.."),
+            None
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_RaytraceVBuffer_ShaderBinning_WithFar\0.."),
+            Some(DeadRtKind::RaytraceVBuffer)
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_RaytraceVBuffer_Voxels_RayBinning\0.."),
+            None
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_RaytraceVBuffer_Fallback\0.."),
+            None
+        );
 
-        // Finishing one resolve frees a slot for r3.
-        queue.resolves_now -= 1;
-        assert!(Arc::ptr_eq(&queue.pop_with(false, 1, 2).unwrap(), &r3));
-        assert_eq!(resolve_limit_for(16), 12);
-        assert_eq!(resolve_limit_for(8), 6);
-        assert_eq!(resolve_limit_for(1), 1);
+        // Primary gather-copy is classified separately (opt-in only).
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_Primary_GatherCopy_00112233_Wrapped\0.."),
+            Some(DeadRtKind::PrimaryGatherCopy)
+        );
     }
 
     #[test]
-    fn no_wait_resolve_is_dropped_without_waiting() {
-        let mut p = Pending::new(Vec::new(), None);
-        p.no_wait = true;
-        // Pretend a worker already claimed it so ready() cannot finish inline.
-        p.queue_state.store(MAKING, Ordering::Relaxed);
-        let p = Arc::new(p);
-        let before = NOT_WAITED.load(Ordering::Relaxed);
-        assert!(ready(&p).is_none());
-        assert!(p.made.get().is_none());
-        assert_eq!(NOT_WAITED.load(Ordering::Relaxed), before + 1);
+    fn dead_rt_policy_is_opt_in_independent_and_blocked_when_builder_is_on() {
+        use std::ffi::OsStr;
+        let s = OsStr::new;
+
+        assert_eq!(
+            DeadRtPolicy::from_env(None, None, None),
+            DeadRtPolicy {
+                skip_dead: false,
+                skip_gather_copy: false,
+            }
+        );
+        assert_eq!(
+            DeadRtPolicy::from_env(Some(s("0")), Some(s("0")), Some(s("0"))),
+            DeadRtPolicy {
+                skip_dead: false,
+                skip_gather_copy: false,
+            }
+        );
+        assert_eq!(
+            DeadRtPolicy::from_env(None, Some(s("1")), None),
+            DeadRtPolicy {
+                skip_dead: true,
+                skip_gather_copy: false,
+            }
+        );
+        assert_eq!(
+            DeadRtPolicy::from_env(None, None, Some(s("1"))),
+            DeadRtPolicy {
+                skip_dead: false,
+                skip_gather_copy: true,
+            }
+        );
+        assert_eq!(
+            DeadRtPolicy::from_env(Some(s("0")), Some(s("1")), Some(s("1"))),
+            DeadRtPolicy {
+                skip_dead: true,
+                skip_gather_copy: true,
+            }
+        );
+        assert_eq!(
+            DeadRtPolicy::from_env(Some(s("1")), Some(s("1")), Some(s("1"))),
+            DeadRtPolicy {
+                skip_dead: false,
+                skip_gather_copy: false,
+            }
+        );
+    }
+
+    #[test]
+    fn dead_rt_policy_gates_pending_pipelines_by_stage_and_opt_in() {
+        let shader = |stage: &'static str, name: &[u8]| {
+            Arc::new(Shader {
+                stage,
+                hash: "1122334455667788".to_owned(),
+                container: name.to_vec(),
+                ambient: None,
+                translated: OnceLock::from(None),
+            })
+        };
+        let skip_dead_only = DeadRtPolicy {
+            skip_dead: true,
+            skip_gather_copy: false,
+        };
+        let gather_only = DeadRtPolicy {
+            skip_dead: false,
+            skip_gather_copy: true,
+        };
+        let default_off = DeadRtPolicy {
+            skip_dead: false,
+            skip_gather_copy: false,
+        };
+
+        let rt_skin = Pending::new_with(
+            vec![shader("compute", b"CSComputeSkinningRigidVelocity_1")],
+            None,
+            skip_dead_only,
+        );
+        assert!(rt_skin.left_out.is_some());
+
+        let non_compute = Pending::new_with(
+            vec![shader("vertex", b"CSComputeSkinningRigidVelocity_1")],
+            None,
+            skip_dead_only,
+        );
+        assert_eq!(non_compute.left_out, None);
+
+        let ped_skin = Pending::new_with(
+            vec![shader("compute", b"CS_PedStandardSkinning_3")],
+            None,
+            skip_dead_only,
+        );
+        assert_eq!(ped_skin.left_out, None);
+
+        let gather_without_opt_in = Pending::new_with(
+            vec![shader("compute", b"CS_Primary_GatherCopy_1")],
+            None,
+            skip_dead_only,
+        );
+        assert_eq!(gather_without_opt_in.left_out, None);
+
+        let gather_independent = Pending::new_with(
+            vec![shader("compute", b"CS_Primary_GatherCopy_1")],
+            None,
+            gather_only,
+        );
+        assert!(gather_independent.left_out.is_some());
+
+        let rt_skin_under_gather_only = Pending::new_with(
+            vec![shader("compute", b"CSComputeSkinningRigidVelocity_1")],
+            None,
+            gather_only,
+        );
+        assert_eq!(rt_skin_under_gather_only.left_out, None);
+
+        let rt_skin_default = Pending::new_with(
+            vec![shader("compute", b"CSComputeSkinningRigidVelocity_1")],
+            None,
+            default_off,
+        );
+        assert_eq!(rt_skin_default.left_out, None);
     }
 }

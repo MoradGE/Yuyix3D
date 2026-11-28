@@ -8,18 +8,21 @@
 #        2 same without frame generation
 #        3 Series S + DLSS Quality + frame generation 2x (faster, softer)
 #        4 Series X 1440p + DLSS Performance + frame generation 2x
-#        5/6 EXTREME: DLSS Performance, no frame cap, big pools, High priority
-#        7/8 EXTREME: DLSS Quality, no frame cap, big pools, High priority
-# -NoFrameGen turns frame generation off for any mode (PLAY_FRAMEGEN2.cmd uses it).
 param(
-    [ValidateSet('1', '2', '3', '4', '5', '6', '7', '8')][string]$Mode = '1',
+    [ValidateSet('1', '2', '3', '4', '5', '6')][string]$Mode = '1',
     [string]$GameDir = '',
     [switch]$Check,
-    [switch]$NoFrameGen,
-    [switch]$NoBackup
+    [switch]$NoBackup,
+    # 启用人脸网格重定位计算，修复人物只剩眼睛、牙齿而脸部网格缺失的问题。
+    [switch]$FaceMeshFix
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
+
+# 标题管线哈希：前者负责人脸网格重定位，后者负责热浪/折射。
+# 默认启动为了性能会同时跳过两者；FaceMeshFix 只保留热浪跳过。
+$FACE_MESH_RELOCATION_HASH = '02384a60fda6f2d0'
+$HEAT_HAZE_HASH = '731a39171b568298'
 
 # A game folder holds the executable and its data (a lone copy of the exe does not count).
 function Test-GameDir([string]$d) {
@@ -47,28 +50,13 @@ if (-not (Test-GameDir $GameDir)) {
 }
 $gameExe = Join-Path $GameDir 'game_scarlett_master.exe'
 
-# Each mode is the same settings with or without frame generation: -NoFrameGen drops it.
-$fg = $true
 switch ($Mode) {
-    '1' { $opts = @{}; $base = 'Series X 2560x1440, DLSS Quality' }
-    '2' { $opts = @{}; $base = 'Series X 2560x1440, DLSS Quality'; $fg = $false }
-    '3' { $opts = @{ SeriesS = $true }; $base = 'Series S, DLSS Quality' }
-    '4' { $opts = @{ Dlss = 'performance' }; $base = 'Series X 2560x1440, DLSS Performance' }
-    '5' { $opts = @{ SeriesS = $true; Dlss = 'performance'; Fps = 1000 }; $base = 'EXTREME: Series S, DLSS Performance, no cap, big pools, High priority' }
-    '6' { $opts = @{ Dlss = 'performance'; Fps = 1000 }; $base = 'EXTREME: Series X 2560x1440, DLSS Performance, no cap, big pools, High priority' }
-    '7' { $opts = @{ SeriesS = $true; Fps = 1000 }; $base = 'EXTREME: Series S, DLSS Quality, no cap, big pools, High priority' }
-    '8' { $opts = @{ Fps = 1000 }; $base = 'EXTREME: Series X 2560x1440, DLSS Quality, no cap, big pools, High priority' }
-}
-if ($NoFrameGen) { $fg = $false }
-if ($fg) { $opts.FrameGen = $true; $what = "$base, frame generation 2x" }
-else { $what = "$base, no frame generation" }
-if ($NoFrameGen) {
-    # play-foxhound.ps1 applies the F1 menu's saved choice over this one at every start.
-    $menuFile = Join-Path $repo 'victory-settings.txt'
-    if (Test-Path -LiteralPath $menuFile) {
-        $saved = Get-Content -LiteralPath $menuFile | Where-Object { $_ -match '^\s*VICTORY_MENU_FRAMEGEN\s*=\s*[1-6]\s*$' } | Select-Object -First 1
-        if ($saved) { Write-Host 'Note: victory-settings.txt turns frame generation on (F1 menu). Delete it, or turn frame generation off in F1, for this run to stay without it.' }
-    }
+    '1' { $opts = @{ FrameGen = $true }; $what = 'Series X 2560x1440, DLSS Quality, frame generation 2x' }
+    '2' { $opts = @{}; $what = 'Series X 2560x1440, DLSS Quality, no frame generation' }
+    '3' { $opts = @{ SeriesS = $true; FrameGen = $true }; $what = 'Series S, DLSS Quality, frame generation 2x' }
+    '4' { $opts = @{ Dlss = 'performance'; FrameGen = $true }; $what = 'Series X 2560x1440, DLSS Performance, frame generation 2x' }
+    '5' { $opts = @{ SeriesS = $true; Dlss = 'performance'; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series S, DLSS Performance, frame generation 2x, no cap, big pools, High priority' }
+    '6' { $opts = @{ Dlss = 'performance'; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series X 2560x1440, DLSS Performance, frame generation 2x, no cap, big pools, High priority' }
 }
 $sl = Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'
 $victory = Join-Path $repo 'target\release\victory.exe'
@@ -121,7 +109,7 @@ if (-not (Test-Path (Join-Path $sl 'sl.interposer.dll'))) {
     try { & (Join-Path $PSScriptRoot 'get-nvidia-sdks.ps1') }
     catch { Write-Host "Could not get them ($($_.Exception.Message)): the game runs without DLSS and frame generation." }
 }
-if ($hagsOff -and $opts.FrameGen) { Write-Host 'Hardware-accelerated GPU scheduling is off: frame generation will not work until it is on.' }
+if ($hagsOff) { Write-Host 'Hardware-accelerated GPU scheduling is off: frame generation will not work until it is on.' }
 
 # 4. Start (play-foxhound.ps1 builds target\release\victory.exe the first time).
 if (-not (Test-Path $victory)) { Write-Host 'First start: building the layer, a few minutes ...' }
@@ -136,9 +124,13 @@ $more = @{ VICTORY_PLACED_ORDER = '1' }
 if ($cpus -ge 24) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '8' }
 elseif ($cpus -ge 16) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '6' }
 # Extreme: the landing pool sat full at 8 (x6.1-6.6 of 8 in AnyXboxX's heavy scenes), one more pipeline worker.
-if (($Mode -in @('5', '6', '7', '8')) -and $cpus -ge 24) { $more.VICTORY_LAND_THREADS = '12'; $more.VICTORY_PIPELINE_WORKERS = '4' }
+if (($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.VICTORY_LAND_THREADS = '12'; $more.VICTORY_PIPELINE_WORKERS = '4' }
 if ($env:GTA6_NO_TUNE -eq '1') { $more = @{}; Write-Host 'GTA6_NO_TUNE=1: foxhound defaults (no pool or placed-order tuning).' }
 else { Write-Host ("Tuning for {0} logical CPUs: {1}" -f $cpus, (($more.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')) }
+if ($FaceMeshFix) {
+    $more.VICTORY_LEAVE_OUT = $HEAT_HAZE_HASH
+    Write-Host "Face mesh relocation enabled (kept $FACE_MESH_RELOCATION_HASH; heat haze remains skipped)."
+}
 $opts.More = $more
 # RTX 50 cards do multi frame generation: 4x there (the layer asks the driver and gives no more than it does).
 # GTA6_FRAMEGEN_X=2..6 overrides. RTX 40 stays at 2x.
@@ -149,7 +141,7 @@ if ($opts.FrameGen) {
     $fgx = if ($opts.FrameGenX) { $opts.FrameGenX } else { 2 }
     Write-Host ('GPU: {0}; frame generation {1}x' -f $gpuName, $fgx)
 }
-if ($Mode -in @('5', '6', '7', '8')) {
+if ($Mode -in @('5', '6')) {
     # Raise the game to High priority once it is up (the submitting thread is the limit).
     $null = Start-Job -ArgumentList $repo -ScriptBlock {
         param($r)

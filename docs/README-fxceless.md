@@ -262,23 +262,6 @@ title's window has focus:
 | F / H | stick clicks |
 | Esc, Tab | Menu, View |
 
-That pad behaves like a pad a PC player tuned, not like a key press:
-
-- Sticks and triggers ramp to where the keys ask over `VICTORY_PAD_RAMP_MS`
-  (60 ms by default), so a tap walks and holding the key runs; `0` snaps them
-  back to the keys as they are pressed, the old way.
-- With **MOUSE CAPTURE** on (F1 menu, `VICTORY_MOUSE_CAPTURE=1`) the mouse
-  turns the right stick, and the stick returns to the centre shortly after
-  the mouse stops. `VICTORY_MOUSE_SENS` is the stick travel per pixel (0.05
-  by default; `0` turns mouse-look off). It only applies while no XInput pad
-  is connected: with a real pad in hand the mouse belongs to it.
-- `VICTORY_PAD_KEYS=rb=e,lt=space` rebinds any control to another key. Names
-  are `a b x y up down left right lb rb ls rs menu view`, `lt`/`rt`, and
-  `lstick_up|down|left|right`, `rstick_up|down|left|right`; keys are one
-  letter or digit, or `esc tab enter backspace space shift ctrl alt f1`..`f12`
-  and the arrows (`,`, `.`, `/`, `;`, `'`, `-`, `=`, `[`, `]`, `` ` `` too).
-  A rebound control loses its default key. Separate pairs with commas.
-
 ## Commands
 
 ```

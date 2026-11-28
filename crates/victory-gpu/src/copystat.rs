@@ -129,6 +129,11 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    /// The title's barrier group calls by what they say of unordered
+    /// access: one ends, one only begins, none named.
+    GroupsEndWrites,
+    GroupsBeginWrites,
+    GroupsOther,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -262,6 +267,16 @@ pub(crate) fn card_waited(us: u64, what: impl FnOnce() -> String) {
     if us > longest.0 {
         *longest = (us, text);
     }
+}
+
+/// The barriers of the title's groups by `(kind, [sync before, sync after,
+/// access before, access after])`, counted.
+static GROUP_BARRIERS: Mutex<Option<HashMap<(u32, [u32; 4]), u64>>> = Mutex::new(None);
+
+/// A barrier of one of the title's groups.
+pub(crate) fn group_barrier(kind: u32, values: [u32; 4]) {
+    let mut seen = GROUP_BARRIERS.lock().unwrap_or_else(|e| e.into_inner());
+    *seen.get_or_insert_with(HashMap::new).entry((kind, values)).or_default() += 1;
 }
 
 /// Whether an experiment on barriers is on (`VICTORY_BARRIER_TEST`): bit 0
@@ -404,27 +419,14 @@ fn big_blocks() -> String {
 
 /// The system's allocator with every block counted in [`OWN`] (two atomic
 /// additions per allocation and per release: diagnostics builds only).
-/// With the `mimalloc` feature the blocks come from mimalloc instead.
-///
-/// A plain release build uses the system allocator directly: before this
-/// gate it was still routed through `Counting`, so every allocation paid
-/// two atomics plus a small-block branch for stats nobody read.
-#[cfg(any(feature = "diagnostics", test))]
 struct Counting;
-
-/// Where [`Counting`] gets its blocks.
-#[cfg(all(any(feature = "diagnostics", test), not(feature = "mimalloc")))]
-const INNER: std::alloc::System = std::alloc::System;
-#[cfg(all(any(feature = "diagnostics", test), feature = "mimalloc"))]
-const INNER: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 // SAFETY: every call goes to the system's allocator unchanged; only
 // counters are kept beside it.
-#[cfg(any(feature = "diagnostics", test))]
 unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { INNER.alloc(layout) };
+        let at = unsafe { std::alloc::System.alloc(layout) };
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -434,7 +436,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { INNER.alloc_zeroed(layout) };
+        let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -446,12 +448,12 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         own(layout.size(), false);
         big(at, layout.size(), false);
         // SAFETY: the caller's contract, passed on.
-        unsafe { INNER.dealloc(at, layout) };
+        unsafe { std::alloc::System.dealloc(at, layout) };
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let moved = unsafe { INNER.realloc(at, layout, size) };
+        let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
         if !moved.is_null() {
             own(layout.size(), false);
             own(size, true);
@@ -462,7 +464,6 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     }
 }
 
-#[cfg(any(feature = "diagnostics", test))]
 #[global_allocator]
 static HEAP: Counting = Counting;
 
@@ -839,8 +840,9 @@ fn log_memory() {
     }
     }
     let targets = crate::resource::targets_census();
+    let [targets_made, targets_released] = crate::resource::TARGET_TEXTURES.each_ref().map(|n| n.load(Relaxed));
     tracing::info!(
-        "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB",
+        "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB. Of the first, {} whose title memory has a newer target now {:.0} MB and {} whose title          memory is not mapped now, placed or not, {:.0} MB; title textures the host renders to or writes since the          start: {targets_made} made, {targets_released} released",
         targets[0],
         mb(targets[1]),
         targets[10],
@@ -853,6 +855,10 @@ fn log_memory() {
         mb(targets[7]),
         targets[8],
         mb(targets[9]),
+        targets[12],
+        mb(targets[13]),
+        targets[14],
+        mb(targets[15]),
     );
     tracing::info!(
         "memory let go since the start: {} windows outside buffers {:.0} MB, {} staging buffers \
@@ -972,56 +978,10 @@ fn log_memory() {
     tracing::info!(
         "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
          memory that is in more than one window, and is copied once for each); host lists never \
-         reset since they were made: {}; windows grown (VICTORY_WINDOW_GROW): {} since the start, \
-         {} taken over and still held {:.0} MB, {} slots of the heap and {} of draws' tables moved \
-         to the longer one",
+         reset since they were made: {}",
         mb(copies[3]),
         mb(crate::shadow::window_cover()),
         lists[3],
-        crate::shadow::GROWN[0].load(Relaxed),
-        crate::shadow::taken_over_held().0,
-        mb(crate::shadow::taken_over_held().1),
-        crate::shadow::GROWN[1].load(Relaxed),
-        crate::shadow::GROWN[2].load(Relaxed),
-    );
-    if crate::shadow::grow() {
-        log_heap_elsewhere();
-    }
-}
-
-/// The memory line on the slots the pass over the heap found showing another
-/// copy than the one it brings up to date (`VICTORY_WINDOW_GROW`).
-fn log_heap_elsewhere() {
-    use crate::draw::{
-        HEAP_ELSEWHERE_OUTSIDE, HEAP_ELSEWHERE_SLOTS, HEAP_ELSEWHERE_WHY, HEAP_LOOKS, HEAP_MADE_AGAIN_NULL,
-        HEAP_VIEWS_ELSEWHERE, HEAP_VIEWS_STILL_ELSEWHERE,
-    };
-    // Shown kind by found kind (`crate::shadow::copy_kind`).
-    let w = |shown: usize, found: usize| HEAP_ELSEWHERE_WHY[shown * 5 + found].load(Relaxed);
-    let (looks, passes) = (HEAP_LOOKS[0].load(Relaxed), HEAP_LOOKS[1].load(Relaxed));
-    let elsewhere = HEAP_VIEWS_ELSEWHERE.load(Relaxed);
-    let named = [w(0, 1), w(1, 1), w(2, 1), w(1, 2), w(1, 3), w(3, 1), w(3, 3), (0..5).map(|f| w(4, f)).sum::<u64>()];
-    tracing::info!(
-        "memory, heap slots elsewhere: {elsewhere} in {looks} looks over {passes} passes ({:.3} a pass), \
-         {} distinct slots; still elsewhere after being made again {}; begin outside their buffer {}; \
-         shown -> found: taken over -> window {}, window -> window {}, own bytes -> window {}, \
-         window -> own bytes {}, window -> title buffer {}, title buffer -> window {}, \
-         title buffer -> title buffer {}, let go -> any {}, other {}; made again on the longer window \
-         and left null {}",
-        elsewhere as f64 / passes.max(1) as f64,
-        HEAP_ELSEWHERE_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).len(),
-        HEAP_VIEWS_STILL_ELSEWHERE.load(Relaxed),
-        HEAP_ELSEWHERE_OUTSIDE.load(Relaxed),
-        named[0],
-        named[1],
-        named[2],
-        named[3],
-        named[4],
-        named[5],
-        named[6],
-        named[7],
-        elsewhere.saturating_sub(named.iter().sum()),
-        HEAP_MADE_AGAIN_NULL.load(Relaxed),
     );
 }
 
@@ -1445,6 +1405,23 @@ pub(crate) fn log(frames: f64) {
         c[C::IndirectBounded as usize],
         barrier_test()
     );
+    tracing::info!(
+        "  the title's barrier group calls, per frame: {:.0} end an unordered access, {:.0} only begin one, \
+         {:.0} name none",
+        c[C::GroupsEndWrites as usize],
+        c[C::GroupsBeginWrites as usize],
+        c[C::GroupsOther as usize]
+    );
+    let barriers = GROUP_BARRIERS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let mut barriers: Vec<_> = barriers.into_iter().flatten().collect();
+    barriers.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    for ((kind, [sync_before, sync_after, before, after]), n) in barriers.into_iter().take(24) {
+        tracing::info!(
+            "  barriers in groups: {:.1} a frame of kind {kind} (0 global, 1 texture, 2 buffer), sync \
+             {sync_before:#x} -> {sync_after:#x}, access {before:#x} -> {after:#x}",
+            n as f64 / frames
+        );
+    }
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.
     let compared = COMPARED.lock().unwrap_or_else(|e| e.into_inner()).take();

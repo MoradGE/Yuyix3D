@@ -4,9 +4,9 @@ Runs an Xbox Series title natively on Windows from **your own copy** of it, on N
 **Series S** profile. **This repository contains no game files, code or assets**: you need your own dump.
 
 Yuyix3D is [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) (itself built on
-[foxhound](https://github.com/readmet3xt-lab/foxhound) and [VIctory](https://github.com/Marvisak/VIctory)) with
-[aszterrr/VIctory-NVIDIA-Azter](https://github.com/aszterrr/VIctory-NVIDIA-Azter) merged in, and a few changes
-of its own and ported from other forks. All credit for the layer goes to them; GPL-3.0 like its upstream.
+[foxhound](https://github.com/readmet3xt-lab/foxhound) and [VIctory](https://github.com/Marvisak/VIctory)), as of
+its commit d4b5d51 (2026-11-28), with a few changes of its own and ported from other forks. All credit for the
+layer goes to them; GPL-3.0 like its upstream.
 
 ## Play
 
@@ -20,71 +20,73 @@ of its own and ported from other forks. All credit for the layer goes to them; G
 4. Play again. F1 opens the settings menu (DLSS mode, Series S resolution down to 540p, frame generation,
    water light).
 
+After updating to a new version, rebuild and run the warm-up again.
+
 ## What Yuyix3D adds
 
-- **Faces no longer vanish** (`VICTORY_SHOW_AFTER=0` in `play-yuyix3d.ps1`): with play-foxhound's default a
-  slot showed a 1x1 gray stand-in with alpha 0.5 for 1-3 frames whenever its texture was renewed, and the skin
-  of faces disappeared (eyes and mouth left).
+- **Series S by default**, also after a restart from F1 (`-SeriesX` picks Series X).
+- **Faces no longer vanish** (`VICTORY_SHOW_AFTER=0`): with 1 a slot showed a 1x1 gray stand-in with alpha 0.5
+  for 1-3 frames whenever its texture was renewed, and the skin of faces disappeared (eyes and mouth left).
 - **Ray-tracing skinning left out** while the structure builder is off (`VICTORY_RT_SKIN=1` runs it; F1 item).
-- **Lost texture swaps remade** (`VICTORY_KEPT_SWEEP`).
 - **Less RAM**: `VICTORY_SMALL_HOST` and `VICTORY_XMEM_SECTION_KB` (from Project Neptune VI) and
   `VICTORY_TRIM_BELOW_MB` (from [advantyx/VIctyx](https://github.com/advantyx/VIctyx)).
 - **Diagnostics**: per-program GPU pass times (`VICTORY_PASS_TIMES=1`, diag builds), logging on threads of its
   own (`VICTORY_LOG_FILE`), stack walks that stop at a frame register outside the thread's stack.
 
-Measured on an RTX 3060 Ti 8 GB (PCIe x2) with an i5-12400F and 32 GB: Series S with DLSS, about 20 fps in the
-prison and 9-15 fps in the open world, the card the limit. Faster cards go further.
+## Known problems (2026-11-28, RTX 3060 Ti 8 GB)
+
+- Black shapes where there should be foam (a boat's wake, waves) and a black patch on beach sand. Some swamp
+  trees only appear on contact. Nine compute shaders did not translate in that run ("no wave32 lowering for this
+  wave64 program"); not confirmed as the cause.
+- In a 17-minute run with Series S at 540p: about 12 fps in the open world, down to 6 once video memory went
+  over Windows' budget. Faster cards with more memory go further.
 
 ---
 
-# VIctory on NVIDIA — Azter fork
+# VIctory on NVIDIA
 
-A fork of **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**, which in turn
-is a fork of [foxhound](https://github.com/readmet3xt-lab/foxhound) and of
-[VIctory](https://github.com/Marvisak/VIctory). The layer itself — the loader, the Direct3D 12 back end, the
-shader recompiler, the F1 menu, the F3 panel, DLSS/frame generation and the launcher — is all their work.
-All credit for the base goes upstream; this fork only adds the patches listed below.
-
-## This fork: what is different
-
-- **mimalloc** as the game's allocator (upstream measured 24.7 → 26.9 fps on an RTX 4090).
-- **Ray tracing**: the shader caches the page directory of each ray walk (`VICTORY_MEMORY_NEAR`), the BVH
-  builder recycles its fault pages (`VICTORY_RT_FAULT_MB`, 1024 MiB by default) and the ray-tracing resolves
-  get their own queue.
-- **8 GB cards**: the memory kept for render targets follows their peak instead of a flat 3 GB, so face
-  textures are no longer starved (the black faces on the Series S and 720p profiles); `VICTORY_RENDER_720P=1`
-  renders the scene at 720p under a 1440p output.
-- **Memory**: the commit budget counts what the page file can still grow by (no false "host memory
-  pressure"); `VICTORY_KEEP_RAM_GB=<n>` pins a minimum working set, and a texture block no longer waits on
-  the pool's lock.
-- **Frame generation**: re-arms itself when it gets stuck showing one frame a present
-  (`VICTORY_FRAMEGEN_REARM`, 90 presents); Reflex is only on while frame generation is on.
-- **Picture**: NaN/Inf scrub in the light estimate (the rectangular light blocks), the `SDWA` operand bug, a
-  pipeline hash for faces, and DLAA falling back to Quality where the scene does not fit, instead of the
-  fatal error at load.
-
-**Build** (from this folder; needs [Rust](https://rustup.rs) and the Visual Studio Build Tools with
-"Desktop development with C++", which also compiles mimalloc's C):
-
-```bash
-git clone https://github.com/aszterrr/VIctory-NVIDIA-Azter
-cd VIctory-NVIDIA
-cargo build --locked --release -p victory
-.\Get-NVIDIA-DLSS.cmd
-powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
-```
-
-The binary is `target\release\victory.exe`. It is self-contained: copy it next to `game_scarlett_master.exe`
-in your dump, or keep it here with `victory.toml`'s `game_dir` pointing at the dump. Checks:
-`cargo check --workspace --all-targets`, `cargo test -p victory-gpu --lib`,
-`cargo test -p victory-shader --lib`.
+> **Reporting a problem?** Please attach **both** logs from the run that went
+> wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
+> bar of File Explorer to get there.
+>
+> 1. **The play log**, in `%LOCALAPPDATA%\victory\logs\`: the newest
+>    `victory-nvidia-play-<date>-<time>-<number>.log` (from `victory.exe`) or
+>    `victory-nvidia-<date>-<time>.log` (from the script launcher). The window
+>    shows its path at the start, on the line `Log: ...`.
+> 2. **The crash log**: `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log`, and,
+>    if there is one from that run, the newest `victory-<date>-<time>-<number>.crash.log`
+>    in `%LOCALAPPDATA%\VIctory\data\7952987A\temp\`.
+>
+> Also say which GPU, Windows version (10 or 11) and release you used.
+>
+> **Labels.** Please label your issue or pull request so it reaches the right
+> list. If GitHub doesn't let you set labels, put the label in your title instead,
+> for example `[crash] Stops after the first cutscene`: a bot turns the
+> tags into labels and takes them out of the title.
+>
+> - **What it is:** `bug`, `crash`, `performance`, `enhancement`, `question`,
+>   `documentation` or `report` (a test report or results, nothing to fix).
+> - **Where it shows:** `rendering`, `lighting`, `shaders`, `dlss`,
+>   `frame-generation`, `memory`, `startup`, `audio`, `input` or `cutscene`.
+> - **Your setup:** `NVIDIA`, `AMD` or `INTEL`, plus `RAYTRACING` if ray tracing
+>   was on, `series-s` for the Series S profile and `linux-proton` on Linux.
+>
+> **Opening a pull request?** Label it with what it does: `pr-fix`,
+> `pr-feature`, `pr-performance`, `pr-diagnostics`, `pr-refactor`, `pr-docs` or
+> `pr-tests`. Add the area labels above too, and link the issue it fixes
+> (`Fixes #123`). Say how you tested it: your GPU, and what you saw before and
+> after.
+>
+> **Before you start on a fix,** search the open pull requests (and #1138) for
+> the issue number and the files you plan to change, and comment `/claim` on the
+> issue so others know you're on it. Opening a draft pull request early works too.
 
 ## Frame generation: what your card supports
 
 | Your card | Frame generation | Limits |
 | --- | --- | --- |
 | GeForce RTX 40 and RTX 50 | **DLSS frame generation** | 2x on RTX 40; more than 2x (up to 6x) needs an RTX 50 |
-| GeForce RTX 20 and RTX 30 | **AMD FSR 3 frame generation** (DLSS frame generation needs an RTX 40 or later) | **2x at most**. DLSS upscaling still works on these cards, so the Series X profile is fine |
+| GeForce RTX 20 and RTX 30 | **AMD FSR 3 frame generation**, or **DLSS multi frame generation (MFG) through the [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) mod** (F1, MFG UNLOCKER; see [below](#mfg-unlocker)) | FSR 3: **2x at most**. MFG Unlocker: a third-party mod, not made or supported by NVIDIA or by this fork; NVIDIA itself offers DLSS frame generation only on RTX 40 and later. DLSS upscaling works on these cards either way, so the Series X profile is fine |
 | Other cards (no DLSS) | **AMD FSR 3 frame generation** | **2x at most, Series S profile only** (F1 menu, CONSOLE): without DLSS the game's own upscaler, which FSR 3 needs, only takes the Series S sizes. Not tested here |
 
 - **At every start the game tells you** which one your card runs, and why
@@ -144,10 +146,13 @@ in your dump, or keep it here with `victory.toml`'s `game_dir` pointing at the d
   on. So the first start plays about 20 seconds, says so at the top of the
   picture, and starts the game again. It doesn't happen again for that version
   (a mark is kept in `%LOCALAPPDATA%\victory\warmed`).
-- RTX 20 and 30 cards can try DLSS frame generation with the
-  [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) mod (not ours, and
-  not tested with this fork, which was only run on an RTX 50). It is an option,
-  off by default: **F1, MFG UNLOCKER, ON**, then restart. On, the next start
+- <a id="mfg-unlocker"></a>**RTX 20 and 30 cards: DLSS multi frame generation
+  (MFG) works through the [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker)
+  mod.** The fork supports loading it, but the mod is someone else's: it is not
+  made or supported by NVIDIA (whose DLSS frame generation is for RTX 40 and
+  later) or by this fork, and we have not tested it on an RTX 20 or 30
+  ourselves. It is an option, off by default: **F1, MFG UNLOCKER, ON**, then
+  restart. On, the next start
   downloads it by itself from the mod's own GitHub release (v1.7.2, about 5 MB,
   checked against the SHA-256 its author published) into
   `%LOCALAPPDATA%\victory\mfg-unlocker`, and every start loads it. Nothing is
@@ -157,7 +162,7 @@ in your dump, or keep it here with `victory.toml`'s `game_dir` pointing at the d
   menu. The start's notice says "UNLOCKED BY A MOD" and the log says it was
   loaded. If the game crashes or frame generation fails, turn it off in F1 (or
   add `VICTORY_MFG_UNLOCKER=` to `%LOCALAPPDATA%\victory\victory-settings.txt`).
-  FSR 3 frame generation (2x) is the supported way on those cards. A
+  FSR 3 frame generation (2x) is the fully supported way on those cards. A
   `winmm.dll` copy of the mod beside `victory.exe` still works too.
 
 **In the game**
@@ -174,9 +179,8 @@ Install [Rust](https://rustup.rs) and the
 with "Desktop development with C++", then in PowerShell:
 
 ```powershell
-git clone https://github.com/aszterrr/VIctory-NVIDIA-Azter
+git clone https://github.com/trustno1-coder/VIctory-NVIDIA
 cd VIctory-NVIDIA
-cargo build --locked --release -p victory
 .\Get-NVIDIA-DLSS.cmd
 powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
@@ -282,6 +286,9 @@ speed, in the picture and in simply being able to play it:
   card a frame. They are left out there: no blocks and 30 fps instead of 25
   on the first boat ride (RTX 5070), with water that is darker and bluer.
   WATER LIGHT in the menu (`VICTORY_WATER_LIGHT=1`) runs them again.
+  `--set VICTORY_WATER_VOLUME_PORTALS=1` separately enables an experimental
+  lowering for the volume-portals compute shader on 32-lane hosts. An explicit
+  `VICTORY_WAVE_WIDE` setting takes precedence.
 - **One command to play**: the launcher builds the layer the first time and
   applies what the menu saved.
 - **`Get-NVIDIA-DLSS.cmd`**: the eight NVIDIA files that are loaded, about
@@ -431,11 +438,8 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 
 A tree of other people's work with a little on top; the history is kept.
 
-- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**:
-  the NVIDIA fork this one is built on — the F1 menu, the F3 panel, the water light
-  switch, frame generation, the launcher and its measurements.
 - **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by
-  readmet3xt-lab: the base of that fork since 2026-11-26, and through it:
+  readmet3xt-lab: the base of this fork since 2026-11-26, and through it:
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
   contributors: the loader, the runtime services, the Direct3D 12 back end and
   the shader recompiler.

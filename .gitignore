@@ -24,9 +24,6 @@
 /extracted/
 /cache/
 /out/
-/.freebuff/
-/.cloud-attachments/
-
 
 # Executables, libraries, symbols
 *.exe

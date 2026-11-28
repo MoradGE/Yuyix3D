@@ -95,6 +95,24 @@ pub(crate) fn limited_host_ram() -> bool {
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
+/// (Ported from Project Neptune VI 1.0.2, `VICTORY_SMALL_HOST`.) A host whose
+/// memory runs out before the card's: what the layer keeps spare for later
+/// (upload memory of submissions) is kept small. On by itself at 24 GiB or
+/// less; `VICTORY_SMALL_HOST=1` or `=0` says so instead. Here (32 GB) the open
+/// world left 0.4-1.9 GB of RAM free (runs of 2026-11-27).
+pub(crate) fn small_host_ram() -> bool {
+    static SMALL: OnceLock<bool> = OnceLock::new();
+    *SMALL.get_or_init(|| {
+        let small = match std::env::var("VICTORY_SMALL_HOST").ok().as_deref().map(str::trim) {
+            Some("1") => true,
+            Some("0") => false,
+            _ => memory_status().is_some_and(|s| s.ullTotalPhys <= 24 * GIB),
+        };
+        tracing::info!(small, "small host memory (VICTORY_SMALL_HOST): spare upload memory kept small");
+        small
+    })
+}
+
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     if was {
         physical < 5 * GIB || commit < 6 * GIB

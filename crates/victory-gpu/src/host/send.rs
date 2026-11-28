@@ -121,7 +121,14 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    if on_card() {
+        256 << 20
+    } else if crate::residency::small_host_ram() {
+        // (Neptune's VICTORY_SMALL_HOST) the PC's memory runs out first
+        128 << 20
+    } else {
+        768 << 20
+    }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -155,7 +162,12 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     }
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    // (Neptune's VICTORY_SMALL_HOST) On a small host from 1 MiB up, and past
+    // 8 MiB by 4 MiB steps: most submissions need far less than 8 MiB, and
+    // doubling made 32 MB of a 17 MB ask.
+    let small = crate::residency::small_host_ram();
+    let size = size.max(if small { 1 << 20 } else { 8 << 20 });
+    let size = if small && size > 8 << 20 { size.next_multiple_of(4 << 20) } else { size.next_power_of_two() };
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,

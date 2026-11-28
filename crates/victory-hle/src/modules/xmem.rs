@@ -332,6 +332,76 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
     }
 }
 
+/// (Ported from Project Neptune VI 1.0.2.) The sizes, in bytes, of the blocks
+/// of [`XMemAllocDefault`] that are a view of a pagefile section of their own
+/// instead of host heap memory (`VICTORY_XMEM_SECTION_KB=<least>[-<most>]`, in
+/// KiB; not given or 0: none).
+///
+/// Neptune's reasoning (its runs 46 and 57): the AMD upscaler's buffer of
+/// 21 MB (Series S) is written whole by shaders every frame and never by the
+/// title's CPU; in watched memory, putting the shaders' writes back makes the
+/// write watch report every page, and the next refresh reads and compares them
+/// for nothing. A view of a section has a second view of ours beside it, as the
+/// title's page pool has: what shaders wrote goes in through that one and
+/// nothing is reported or looked at again. Neptune measured +3.6 % frames with
+/// `20000-21000`. Only for blocks the title's CPU rarely writes.
+fn section_sizes() -> Option<(usize, usize)> {
+    static SIZES: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    *SIZES.get_or_init(|| {
+        let text = std::env::var("VICTORY_XMEM_SECTION_KB").ok()?;
+        let (least, most) = match text.trim().split_once('-') {
+            Some((least, most)) => (least.trim().parse::<usize>().ok()?, most.trim().parse::<usize>().ok()?),
+            None => (text.trim().parse::<usize>().ok()?, usize::MAX >> 10),
+        };
+        (least != 0 && least <= most).then_some((least << 10, most.saturating_mul(1 << 10)))
+    })
+}
+
+/// The blocks of [`XMemAllocDefault`] that are views of sections of their
+/// own ([`section_sizes`]): the section's handle and the bytes mapped.
+static OWN_VIEWS: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
+
+/// A block of `size` bytes as the one view of a new section, where the
+/// title's graphics memory may lie; null if the host refuses.
+fn own_view(size: usize) -> *mut c_void {
+    // Whole 64 KiB blocks: the GPU side guards a view by those.
+    let len = size.next_multiple_of(1 << 16);
+    // SAFETY: plain section creation; committed, as only such a section can
+    // be opened by the GPU side for its own view.
+    let handle = unsafe {
+        CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE | SEC_COMMIT, (len as u64 >> 32) as u32, len as u32, std::ptr::null())
+    };
+    if handle.is_null() {
+        return std::ptr::null_mut();
+    }
+    let (lowest, highest) = address_range(GRAPHICS);
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: lowest as *mut c_void,
+        HighestEndingAddress: highest as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // A change of what title memory shows, as the page pool's mappings are.
+    let _changing = victory_gpu::title_memory_remapping();
+    // SAFETY: a view of our own section at an address of the system's
+    // choice; the parameter points at `requirements`, which outlives the call.
+    let view = unsafe { MapViewOfFile3(handle, GetCurrentProcess(), std::ptr::null(), 0, len, 0, PAGE_READWRITE, &mut parameter, 1) };
+    if view.Value.is_null() {
+        tracing::warn!(size, error = %std::io::Error::last_os_error(), "XMemAllocDefault: no view of a section of its own");
+        // SAFETY: our handle.
+        unsafe { CloseHandle(handle) };
+        return std::ptr::null_mut();
+    }
+    let at = view.Value as usize;
+    victory_gpu::title_memory_section(handle as usize, len as u64, true);
+    victory_gpu::title_memory_remapped(at, len);
+    victory_gpu::title_memory_view(at, len, handle as usize, 0);
+    OWN_VIEWS.lock().unwrap_or_else(|e| e.into_inner()).insert(at, (handle as usize, len));
+    view.Value
+}
+
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
@@ -342,6 +412,20 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             GRAPHICS | ADDRESS_32BIT,
             PAGE_READWRITE,
         );
+    }
+    // (Neptune's VICTORY_XMEM_SECTION_KB) A view starts on 64 KiB: enough for
+    // every alignment up to that.
+    if (attributes >> ALIGNMENT_SHIFT & 0x1f) <= 16 && section_sizes().is_some_and(|(least, most)| (least..=most).contains(&size)) {
+        let at = own_view(size);
+        if !at.is_null() {
+            tracing::info!(
+                kb = size >> 10,
+                at = format_args!("{at:p}"),
+                attributes = format_args!("{attributes:#x}"),
+                "XMemAllocDefault: a block of its own, a view of a section (VICTORY_XMEM_SECTION_KB)"
+            );
+            return at;
+        }
     }
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
@@ -375,6 +459,21 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // SAFETY: the address came from `XMemAlloc` with these attributes: a
     // whole reservation, or a header-prefixed block.
     unsafe {
+        // (Neptune's VICTORY_XMEM_SECTION_KB) A view of a section of its own.
+        let view = OWN_VIEWS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(address as usize));
+        if let Some((handle, len)) = view {
+            // As the title's own free of memory, then as the page pool's
+            // unmapping of a view: what the GPU side noted goes first.
+            victory_gpu::title_memory_freed(address as usize, len);
+            {
+                let _changing = victory_gpu::title_memory_remapping();
+                victory_gpu::title_memory_unmapping(address as usize, len);
+                UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: address }, 0);
+            }
+            victory_gpu::title_memory_section_gone(handle);
+            CloseHandle(handle as HANDLE);
+            return;
+        }
         if attributes & ALLOC_32BIT != 0 {
             VirtualFree(address, 0, MEM_RELEASE);
             return;

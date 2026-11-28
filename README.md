@@ -1,3 +1,42 @@
+# Yuyix3D
+
+Runs an Xbox Series title natively on Windows from **your own copy** of it, on NVIDIA cards, set up for the
+**Series S** profile. **This repository contains no game files, code or assets**: you need your own dump.
+
+Yuyix3D is [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) (itself built on
+[foxhound](https://github.com/readmet3xt-lab/foxhound) and [VIctory](https://github.com/Marvisak/VIctory)) with
+[aszterrr/VIctory-NVIDIA-Azter](https://github.com/aszterrr/VIctory-NVIDIA-Azter) merged in, and a few changes
+of its own and ported from other forks. All credit for the layer goes to them; GPL-3.0 like its upstream.
+
+## Play
+
+1. Build and set up as below (Rust, the Visual Studio C++ build tools); `.\scripts\get-nvidia-sdks.ps1` fetches
+   NVIDIA's Streamline files for DLSS.
+2. `.\scripts\play-yuyix3d.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'` (Series S, DLSS Quality).
+3. After the first run, close the game and make the pipelines ahead:
+   `.\scripts\warm-yuyix3d.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'`. Set the NVIDIA shader cache size to
+   **Unlimited** first (NVIDIA App > Graphics > Global settings), or the driver throws away what it makes and
+   the world turns black while pipelines are made in play.
+4. Play again. F1 opens the settings menu (DLSS mode, Series S resolution down to 540p, frame generation,
+   water light).
+
+## What Yuyix3D adds
+
+- **Faces no longer vanish** (`VICTORY_SHOW_AFTER=0` in `play-yuyix3d.ps1`): with play-foxhound's default a
+  slot showed a 1x1 gray stand-in with alpha 0.5 for 1-3 frames whenever its texture was renewed, and the skin
+  of faces disappeared (eyes and mouth left).
+- **Ray-tracing skinning left out** while the structure builder is off (`VICTORY_RT_SKIN=1` runs it; F1 item).
+- **Lost texture swaps remade** (`VICTORY_KEPT_SWEEP`).
+- **Less RAM**: `VICTORY_SMALL_HOST` and `VICTORY_XMEM_SECTION_KB` (from Project Neptune VI) and
+  `VICTORY_TRIM_BELOW_MB` (from [advantyx/VIctyx](https://github.com/advantyx/VIctyx)).
+- **Diagnostics**: per-program GPU pass times (`VICTORY_PASS_TIMES=1`, diag builds), logging on threads of its
+  own (`VICTORY_LOG_FILE`), stack walks that stop at a frame register outside the thread's stack.
+
+Measured on an RTX 3060 Ti 8 GB (PCIe x2) with an i5-12400F and 32 GB: Series S with DLSS, about 20 fps in the
+prison and 9-15 fps in the open world, the card the limit. Faster cards go further.
+
+---
+
 # VIctory on NVIDIA — Azter fork
 
 A fork of **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**, which in turn

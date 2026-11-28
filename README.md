@@ -28,7 +28,11 @@ All credit for the base goes upstream; this fork only adds the patches listed be
 "Desktop development with C++", which also compiles mimalloc's C):
 
 ```bash
+git clone https://github.com/aszterrr/VIctory-NVIDIA-Azter
+cd VIctory-NVIDIA
 cargo build --locked --release -p victory
+.\Get-NVIDIA-DLSS.cmd
+powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
 
 The binary is `target\release\victory.exe`. It is self-contained: copy it next to `game_scarlett_master.exe`
@@ -131,8 +135,9 @@ Install [Rust](https://rustup.rs) and the
 with "Desktop development with C++", then in PowerShell:
 
 ```powershell
-git clone https://github.com/trustno1-coder/VIctory-NVIDIA
+git clone https://github.com/aszterrr/VIctory-NVIDIA-Azter
 cd VIctory-NVIDIA
+cargo build --locked --release -p victory
 .\Get-NVIDIA-DLSS.cmd
 powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```

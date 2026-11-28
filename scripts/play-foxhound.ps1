@@ -18,6 +18,8 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     [ValidateSet('diag', 'release')][string]$Build = 'release',
     [switch]$SeriesS,
+    # (Yuyix3D) Series S is the default here; -SeriesX (or F1's console choice) picks Series X.
+    [switch]$SeriesX,
     # 1440: output and scene 2560x1440 (Series X, the image is patched); 1080to1440: scene 1920x1080 upscaled by
     # the title; 4k: the stock Series X output (3840x2160).
     [ValidateSet('1440', '1080to1440', '4k')][string]$Res = '1440',
@@ -60,6 +62,7 @@ if (Test-Path -LiteralPath $menuFile) {
     }
 }
 $fpsWanted = $Fps
+if (-not $SeriesX) { $SeriesS = $true }
 if ($menu.Contains('VICTORY_MENU_CONSOLE')) { $SeriesS = $menu['VICTORY_MENU_CONSOLE'] -eq 'series-s' }
 if ($menu['VICTORY_MENU_RES'] -in '1440', '1080to1440', '4k') { $Res = $menu['VICTORY_MENU_RES'] }
 if ($menu['VICTORY_MENU_DLSS'] -in 'off', 'dlaa', 'quality', 'balanced', 'performance') { $Dlss = $menu['VICTORY_MENU_DLSS'] }
@@ -76,7 +79,7 @@ $settings = @{
     VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '1'
     VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
-    VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
+    VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '0'; VICTORY_MAP_THREADS = '1'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
@@ -97,6 +100,10 @@ $settings = @{
     VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
     # Pipelines the title makes are written down, so `victory warm` can make them ahead
     VICTORY_PIPELINE_BOOK = '1'
+    # (Yuyix3D) SHOW_AFTER=0 above: with 1 a slot showed a 1x1 gray stand-in (alpha 0.5) while its texture
+    # uploaded and faces vanished (eyes and mouth left). Less RAM: Neptune's small host and upscaler section,
+    # VIctyx's working-set trim. Here, not in play-yuyix3d.ps1 only, so an F1 restart keeps them.
+    VICTORY_SMALL_HOST = '1'; VICTORY_XMEM_SECTION_KB = '20000-21000'; VICTORY_TRIM_BELOW_MB = '8192'
     # Memory stack (skornuta): unused texture slots given back, old allocators taken anew, small buffers packed
     VICTORY_SLOT_EVICT = '1'
     VICTORY_ALLOCATOR_TRIM = '1'
@@ -157,7 +164,7 @@ $settings.VICTORY_MENU_FG_TYPE = $FgType
 $settings.VICTORY_MENU_FPS = [string]$fpsWanted
 $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
-$settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build$(if ($FrameGenReady -and -not $NoFrameGenReady) { ' -FrameGenReady' })"
+$settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build$(if ($SeriesX) { ' -SeriesX' })$(if ($FrameGenReady -and -not $NoFrameGenReady) { ' -FrameGenReady' })"
 
 $victory = Join-Path $repo "target\$Build\victory.exe"
 if (-not (Test-Path $victory)) {

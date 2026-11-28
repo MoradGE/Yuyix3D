@@ -32,6 +32,6 @@ $switches = [ordered]@{
 }
 foreach ($k in $More.Keys) { $switches[$k] = $More[$k] }
 $play = @{ Exe = $Exe; Dlss = $Dlss; Build = $Build; More = [hashtable]$switches }
-if (-not $SeriesX) { $play.SeriesS = $true }
+if ($SeriesX) { $play.SeriesX = $true }
 if ($FrameGen) { $play.FrameGen = $true } else { $play.NoFrameGenReady = $true }
 & (Join-Path $PSScriptRoot 'play-foxhound.ps1') @play

@@ -78,6 +78,8 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            "VICTORY_MEMORY_NEAR",
+            "VICTORY_BVH_MISS",
             "VICTORY_THREAD_TICKET",
             "VICTORY_LDS_LOOP_ATOMICS",
             "VICTORY_LDS_BOUNDS",
@@ -97,6 +99,11 @@ fn build() -> [u8; 32] {
                 "VICTORY_EARLY_DEPTH=1: pixel programs whose console code tests depth before them get the host's early depth-stencil test"
             );
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
+            bytes.push(0);
+        }
+        // And the NaN scrub (`VICTORY_NAN_SCRUB=1`), only while it is on, as above.
+        if std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1");
             bytes.push(0);
         }
         // And which clean-up passes ran over the translated code.
@@ -159,6 +166,8 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
+        // On a miss the cache concatenates [build, container] back into
+        // `input` for us; the build prefix is always 32 bytes.
         let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
         Ok(encode(&shader))
     }
@@ -170,14 +179,15 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
+        // Chunks API: on a hit no concatenation happens, so a warm cache
+        // adds no per-shader allocation beyond reading the entry.
         let path = cache
-            .get_or_convert(&converter, &input)
+            .get_or_convert_chunks(&converter, &[&build[..], container])
             .map_err(|e| format!("{e:#}"))?;
         if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {

@@ -28,6 +28,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
+use std::sync::atomic::Ordering;
 use std::sync::{Condvar, Mutex, RwLock};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
@@ -325,7 +326,20 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// submissions refresh thousands of host copies (6,664 askings a frame,
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
+/// Fast-path mirror of `journal().kept`: avoids building/sorting `ask_ahead`
+/// ranges and taking an exclusive `journal_mut()` write lock on every flush
+/// while a submission's one asking (`VICTORY_ASK_ONCE`) stands.
+static JOURNAL_KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the submission's one asking (`ask_once`) currently stands.
+pub(crate) fn is_kept() -> bool {
+    JOURNAL_KEPT.load(Ordering::Acquire)
+}
+
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    if is_kept() {
+        return;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -507,6 +521,9 @@ fn ask_early(every: std::time::Duration) {
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
+    if is_kept() {
+        return;
+    }
     let mut j = journal_mut();
     if !j.kept {
         j.ahead.clear();
@@ -586,17 +603,23 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     for (page, parts) in written {
         j.note(page, parts, now);
     }
-    j.kept = !ahead.is_empty();
+    let kept = !ahead.is_empty();
+    j.kept = kept;
     j.ahead = ahead;
+    JOURNAL_KEPT.store(kept, Ordering::Release);
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
+    if !is_kept() {
+        return;
+    }
     let mut j = journal_mut();
     if j.kept {
         j.kept = false;
         j.ahead.clear();
+        JOURNAL_KEPT.store(false, Ordering::Release);
     }
 }
 
@@ -604,6 +627,9 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    if !is_kept() || len == 0 {
+        return;
+    }
     let mut j = journal_mut();
     if !j.kept || len == 0 {
         return;
@@ -750,29 +776,69 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
+/// A held read guard on the write-watch journal, allowing callers to check
+/// many buffers with [`JournalRead::nothing_new_atomic`] without acquiring
+/// `JOURNAL`'s `RwLock` on every single buffer.
+///
+/// Callers MUST drop `JournalRead` before calling any function that acquires
+/// `journal_mut()` (such as [`writes`]).
+pub(crate) struct JournalRead(std::sync::RwLockReadGuard<'static, Journal>);
+
+/// Acquires a shared read guard on the write-watch journal for batched
+/// [`JournalRead::nothing_new_atomic`] checks.
+pub(crate) fn read_journal() -> JournalRead {
+    JournalRead(journal())
+}
+
+impl JournalRead {
+    /// Lock-free check of whether nothing of `[start, end)` was written since
+    /// `copied` (one `AtomicU64` per 64 KiB page from `base` on) was taken.
+    /// Only invokes `ranged_fn` (which may lock `Shadow.ranged`) when a page in
+    /// `[first, last)` is partial (`0`) or older than a recorded write, keeping
+    /// the common whole-page no-op path 100% mutex-free.
+    pub(crate) fn nothing_new_atomic(
+        &self,
+        start: usize,
+        end: usize,
+        base: usize,
+        copied: &[std::sync::atomic::AtomicU64],
+        ranged_fn: impl FnOnce() -> u64,
+    ) -> bool {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        let known = published(start, end);
+        #[cfg(feature = "diagnostics")]
+        if known {
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+        }
+        let j = &*self.0;
+        if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+            return false;
+        }
+        let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+            return false;
+        };
+        let all_nonzero = taken.iter().all(|at| at.load(Ordering::Acquire) != 0);
+        if all_nonzero && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].load(Ordering::Acquire)) {
+            return true;
+        }
+        let ranged = ranged_fn();
+        (ranged != 0 || all_nonzero)
+            && j.written
+                .range(first..last)
+                .all(|(&page, &write)| write <= taken[page - first].load(Ordering::Acquire).max(ranged))
+    }
+}
+
 /// Whether nothing of `[start, end)` was written that a copy with the notes
 /// `copied` (the asking after which each page from page `base` on was taken)
 /// and `ranged` (the asking after which a range that holds this one was
 /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
 /// asked: the submission's asking covers the range, or its blocks are known
 /// by their bits. `false` if something would have to be asked.
+#[cfg(test)]
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
-    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    // The bits first, then the journal, as in `writes`.
-    let known = published(start, end);
-    #[cfg(feature = "diagnostics")]
-    if known {
-        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
-    }
-    let j = journal();
-    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
-        return false;
-    }
-    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
-        return false;
-    };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+    let atomic: Vec<std::sync::atomic::AtomicU64> = copied.iter().map(|&v| std::sync::atomic::AtomicU64::new(v)).collect();
+    read_journal().nothing_new_atomic(start, end, base, &atomic, || ranged)
 }
 
 impl Tracked {
@@ -1070,8 +1136,8 @@ static OPENED: Mutex<Vec<Opened>> = Mutex::new(Vec::new());
 static TO_SETTLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Whether a write fault opens a guarded block without the guards' lock
-/// (`VICTORY_FAULT_UNLOCKED=1`; off unless asked for, or flipped while the
-/// title runs by `VICTORY_AB`).
+/// (`VICTORY_FAULT_UNLOCKED=0` turns it off; on by default, or flipped while
+/// the title runs by `VICTORY_AB`).
 ///
 /// Under the lock the title's threads waited for it more than they did
 /// anything else in a fault: of 281 ms in the handler in 14 frames of play
@@ -1085,12 +1151,17 @@ static TO_SETTLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 /// block another thread is opening waits for that one (100 microseconds at
 /// most), and one with every view of its page to open
 /// (`VICTORY_OPEN_ONE_VIEW=0`) goes the locked way.
+fn unlocked_from_env(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_none_or(|v| v != "0")
+}
+
 fn unlocked() -> bool {
     #[cfg(test)]
     if UNLOCKED_IN_TEST.get() {
         return true;
     }
-    crate::asked_for!("VICTORY_FAULT_UNLOCKED")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| unlocked_from_env(std::env::var_os("VICTORY_FAULT_UNLOCKED").as_deref()))
 }
 
 #[cfg(test)]
@@ -2014,6 +2085,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
         }
     }
+    let soft = soft_runs(first * BLOCK, (last - first) * BLOCK);
     let rest = rest();
     let mut g = guards_timed();
     #[cfg(feature = "diagnostics")]
@@ -2036,7 +2108,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         if let Some((from, to)) = run
             && to != block
         {
-            protect(&mut g, from, to);
+            protect(&mut g, from, to, &soft);
             run = None;
             // Faults of the title's wait for the lock: each block is done on
             // its own, and looked at anew below.
@@ -2048,7 +2120,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         // is (`OPENING`).
         if unsettled(block, block + 1) {
             if let Some((from, to)) = run.take() {
-                protect(&mut g, from, to);
+                protect(&mut g, from, to, &soft);
             }
             continue;
         }
@@ -2061,7 +2133,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             // because one could not be made so. (Or clean, and bytes were put
             // in beside the guard: it stays.)
             if let Some((from, to)) = run.take() {
-                protect(&mut g, from, to);
+                protect(&mut g, from, to, &soft);
             }
             if g.clean.contains(block) {
                 continue;
@@ -2072,11 +2144,11 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
-            protect(&mut g, from, to);
+            protect(&mut g, from, to, &soft);
         }
     }
     if let Some((from, to)) = run {
-        protect(&mut g, from, to);
+        protect(&mut g, from, to, &soft);
     }
     drop(g);
     #[cfg(feature = "diagnostics")]
@@ -2134,10 +2206,10 @@ fn is_view(start: usize, end: usize) -> bool {
 /// at every other view of them are made read-only too: a write through
 /// one of those is this memory written, and only a fault can say so.
 /// `VICTORY_VIEW_GUARD=0` leaves the other views as they are, as before.
-fn protect(g: &mut Guards, from: usize, to: usize) {
+fn protect(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)]) {
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
-    protect_here(g, from, to);
+    protect_here(g, from, to, soft);
     cover(g, from, to);
 }
 
@@ -2249,7 +2321,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
 }
 
 /// [`protect`] for one range, without the other views of its pages.
-fn protect_here(g: &mut Guards, from: usize, to: usize) {
+fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)]) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
@@ -2289,9 +2361,9 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
     // and the block would count as not there. Nothing writes through one
     // before a fault makes it real, which opens it
     // ([`title_memory_made_real`]).
-    let soft = soft_runs(from * BLOCK, (to - from) * BLOCK);
+    let any_soft = soft.iter().any(|&(at, n)| at < to * BLOCK && at + n > from * BLOCK);
     let in_books = |block: usize| soft.iter().any(|&(at, n)| at <= block * BLOCK && (block + 1) * BLOCK <= at + n);
-    if soft.is_empty() && set(from, to) {
+    if !any_soft && set(from, to) {
         note(g, from, to);
         return;
     }
@@ -5280,5 +5352,14 @@ mod many_askers_tests {
         BITS.clear_all(0, usize::MAX);
         assert!(!BITS.any(0, 1 << 31));
         assert!(!BITS.swap_on(70) && BITS.swap_on(70) && BITS.all(70, 71));
+    }
+
+    #[test]
+    fn unlocked_defaults_on_unless_zero() {
+        use std::ffi::OsStr;
+        assert!(super::unlocked_from_env(None));
+        assert!(super::unlocked_from_env(Some(OsStr::new(""))));
+        assert!(super::unlocked_from_env(Some(OsStr::new("1"))));
+        assert!(!super::unlocked_from_env(Some(OsStr::new("0"))));
     }
 }

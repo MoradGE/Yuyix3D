@@ -404,14 +404,27 @@ fn big_blocks() -> String {
 
 /// The system's allocator with every block counted in [`OWN`] (two atomic
 /// additions per allocation and per release: diagnostics builds only).
+/// With the `mimalloc` feature the blocks come from mimalloc instead.
+///
+/// A plain release build uses the system allocator directly: before this
+/// gate it was still routed through `Counting`, so every allocation paid
+/// two atomics plus a small-block branch for stats nobody read.
+#[cfg(any(feature = "diagnostics", test))]
 struct Counting;
+
+/// Where [`Counting`] gets its blocks.
+#[cfg(all(any(feature = "diagnostics", test), not(feature = "mimalloc")))]
+const INNER: std::alloc::System = std::alloc::System;
+#[cfg(all(any(feature = "diagnostics", test), feature = "mimalloc"))]
+const INNER: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 // SAFETY: every call goes to the system's allocator unchanged; only
 // counters are kept beside it.
+#[cfg(any(feature = "diagnostics", test))]
 unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc(layout) };
+        let at = unsafe { INNER.alloc(layout) };
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -421,7 +434,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        let at = unsafe { INNER.alloc_zeroed(layout) };
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -433,12 +446,12 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         own(layout.size(), false);
         big(at, layout.size(), false);
         // SAFETY: the caller's contract, passed on.
-        unsafe { std::alloc::System.dealloc(at, layout) };
+        unsafe { INNER.dealloc(at, layout) };
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
+        let moved = unsafe { INNER.realloc(at, layout, size) };
         if !moved.is_null() {
             own(layout.size(), false);
             own(size, true);
@@ -449,6 +462,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     }
 }
 
+#[cfg(any(feature = "diagnostics", test))]
 #[global_allocator]
 static HEAP: Counting = Counting;
 
@@ -814,6 +828,15 @@ fn log_memory() {
     {
         let [textures, staging] = crate::pool::memory();
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+    {
+        let [copies, bytes] = crate::resource::host_pressure_reclaimed();
+        let [blocks, block_bytes] = crate::pool::let_go();
+        tracing::info!(
+            "host memory reclamation since the start: {copies} unmapped texture copies let go under host pressure ({:.0} MB); {blocks} empty pool blocks let go to Windows ({:.0} MB)",
+            mb(bytes),
+            mb(block_bytes)
+        );
+    }
     }
     let targets = crate::resource::targets_census();
     tracing::info!(
@@ -949,10 +972,56 @@ fn log_memory() {
     tracing::info!(
         "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
          memory that is in more than one window, and is copied once for each); host lists never \
-         reset since they were made: {}",
+         reset since they were made: {}; windows grown (VICTORY_WINDOW_GROW): {} since the start, \
+         {} taken over and still held {:.0} MB, {} slots of the heap and {} of draws' tables moved \
+         to the longer one",
         mb(copies[3]),
         mb(crate::shadow::window_cover()),
         lists[3],
+        crate::shadow::GROWN[0].load(Relaxed),
+        crate::shadow::taken_over_held().0,
+        mb(crate::shadow::taken_over_held().1),
+        crate::shadow::GROWN[1].load(Relaxed),
+        crate::shadow::GROWN[2].load(Relaxed),
+    );
+    if crate::shadow::grow() {
+        log_heap_elsewhere();
+    }
+}
+
+/// The memory line on the slots the pass over the heap found showing another
+/// copy than the one it brings up to date (`VICTORY_WINDOW_GROW`).
+fn log_heap_elsewhere() {
+    use crate::draw::{
+        HEAP_ELSEWHERE_OUTSIDE, HEAP_ELSEWHERE_SLOTS, HEAP_ELSEWHERE_WHY, HEAP_LOOKS, HEAP_MADE_AGAIN_NULL,
+        HEAP_VIEWS_ELSEWHERE, HEAP_VIEWS_STILL_ELSEWHERE,
+    };
+    // Shown kind by found kind (`crate::shadow::copy_kind`).
+    let w = |shown: usize, found: usize| HEAP_ELSEWHERE_WHY[shown * 5 + found].load(Relaxed);
+    let (looks, passes) = (HEAP_LOOKS[0].load(Relaxed), HEAP_LOOKS[1].load(Relaxed));
+    let elsewhere = HEAP_VIEWS_ELSEWHERE.load(Relaxed);
+    let named = [w(0, 1), w(1, 1), w(2, 1), w(1, 2), w(1, 3), w(3, 1), w(3, 3), (0..5).map(|f| w(4, f)).sum::<u64>()];
+    tracing::info!(
+        "memory, heap slots elsewhere: {elsewhere} in {looks} looks over {passes} passes ({:.3} a pass), \
+         {} distinct slots; still elsewhere after being made again {}; begin outside their buffer {}; \
+         shown -> found: taken over -> window {}, window -> window {}, own bytes -> window {}, \
+         window -> own bytes {}, window -> title buffer {}, title buffer -> window {}, \
+         title buffer -> title buffer {}, let go -> any {}, other {}; made again on the longer window \
+         and left null {}",
+        elsewhere as f64 / passes.max(1) as f64,
+        HEAP_ELSEWHERE_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).len(),
+        HEAP_VIEWS_STILL_ELSEWHERE.load(Relaxed),
+        HEAP_ELSEWHERE_OUTSIDE.load(Relaxed),
+        named[0],
+        named[1],
+        named[2],
+        named[3],
+        named[4],
+        named[5],
+        named[6],
+        named[7],
+        elsewhere.saturating_sub(named.iter().sum()),
+        HEAP_MADE_AGAIN_NULL.load(Relaxed),
     );
 }
 

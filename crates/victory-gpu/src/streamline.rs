@@ -14,8 +14,9 @@
 //!   device's direct queue and the swap chain are made through Streamline's
 //!   proxies; every present tags the depth and motion vectors of the last
 //!   upscaling submitted before it, with constants made from it, and sends
-//!   the latency markers Frame Generation needs (Reflex on). Needs the line
-//!   of submissions (`VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1`).
+//!   the latency markers Frame Generation needs (Reflex on while it is).
+//!   Needs the line of submissions (`VICTORY_THIN=1` or
+//!   `VICTORY_ASYNC_SUBMIT=1`).
 //! - `VICTORY_STREAMLINE_DIR`: the folder of `sl.interposer.dll`, its plugins
 //!   and NGX's DLLs (default [`DEFAULT_DIR`]).
 //!
@@ -283,6 +284,8 @@ struct Calls {
     framegen_on: bool,
     framegen_times: u32,
     simulating: Option<u32>,
+    /// Whether Reflex low latency is on ([`set_reflex`]).
+    reflex_on: bool,
 }
 
 static CALLS: Mutex<Calls> = Mutex::new(Calls {
@@ -291,6 +294,7 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
     framegen_on: false,
     framegen_times: 0,
     simulating: None,
+    reflex_on: false,
 });
 
 fn calls() -> std::sync::MutexGuard<'static, Calls> {
@@ -690,8 +694,8 @@ pub fn dlss_framegen_card(name: &str) -> bool {
     model.len() == 4 && (model.starts_with("40") || model.starts_with("50"))
 }
 
-/// The card the host device is made on (`hardware_adapter`; else the first
-/// adapter, where a device made with no adapter named is), its name and LUID.
+/// The adapter the host device goes on ([`crate::host::fast_adapter`], else
+/// the first), its name and LUID.
 fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
     if let Some((adapter, name, _)) = victory_shader::emit::host::hardware_adapter() {
         // SAFETY: a plain DXGI query.
@@ -699,8 +703,10 @@ fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
     }
     // SAFETY: plain DXGI queries.
     unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
+        let adapter = match crate::host::fast_adapter_quiet() {
+            Some(a) => a,
+            None => CreateDXGIFactory1::<IDXGIFactory1>().ok()?.EnumAdapters1(0).ok()?,
+        };
         let desc = adapter.GetDesc1().ok()?;
         let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid))
@@ -930,18 +936,12 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             && functions.reflex_set_options.is_some()
             && functions.pcl_set_marker.is_some();
         if have {
-            if let Some(reflex) = functions.reflex_set_options {
-                let options = abi::ReflexOptions {
-                    base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
-                    mode: abi::REFLEX_LOW_LATENCY,
-                    frame_limit_us: 0,
-                    use_markers_to_optimize: false,
-                    virtual_key: 0,
-                    id_thread: 0,
-                };
-                // SAFETY: filled options.
-                let code = unsafe { reflex(&options) };
-                tracing::info!(code, result = abi::result_name(code), "Streamline: Reflex low latency on (needed by frame generation)");
+            // Only while frame generation is on: ready but off, Reflex's
+            // pacing put our submitting thread to sleep in the present
+            // (about a sixth of its time), with the card idle behind it.
+            if framegen_times() != 0 {
+                set_reflex(&functions, true);
+                calls().reflex_on = true;
             }
             queue = proxied_queue(sl, device);
         }
@@ -952,6 +952,22 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     }
     let _ = FUNCTIONS.set(functions);
     queue
+}
+
+/// Reflex low latency on (frame generation needs it) or off.
+fn set_reflex(functions: &Functions, on: bool) {
+    let Some(reflex) = functions.reflex_set_options else { return };
+    let options = abi::ReflexOptions {
+        base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
+        mode: if on { abi::REFLEX_LOW_LATENCY } else { abi::REFLEX_OFF },
+        frame_limit_us: 0,
+        use_markers_to_optimize: false,
+        virtual_key: 0,
+        id_thread: 0,
+    };
+    // SAFETY: filled options.
+    let code = unsafe { reflex(&options) };
+    tracing::info!(on, code, result = abi::result_name(code), "Streamline: Reflex low latency (needed by frame generation, only while it is on)");
 }
 
 fn log_version(sl: &Sl, feature: u32, name: &str) {
@@ -1807,6 +1823,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         }
     }
     let wanted = framegen_wanted();
+    if (wanted != 0) != calls.reflex_on {
+        set_reflex(functions, wanted != 0);
+        calls.reflex_on = wanted != 0;
+    }
     let on = on && wanted != 0;
     let times = if on { wanted } else { 0 };
     if on != calls.framegen_on || times != calls.framegen_times {
@@ -1814,8 +1834,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         // `VICTORY_FRAMEGEN_X=2..6`: frames shown for each one rendered (2 unless set), no more
         // than this card and driver generate (the state says how many: 5 on an RTX 50).
         let mut generated = wanted.max(2) - 1;
-        if on
-            && generated > 1
+        // Off too: Streamline refuses an off with more frames than the card makes ("invalid state"), and
+        // it was asked again at every present (711 times in a run with the menu's 4X on an RTX 40).
+        if generated > 1
             && let Some(get_state) = functions.dlssg_get_state
         {
             let mut state = abi::DlssgState::default();
@@ -2005,9 +2026,56 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
                     "DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
                 );
             }
+            let (count, rearm) =
+                stuck_step(FG_STUCK.load(Relaxed), calls.framegen_times, state.num_frames_actually_presented, rearm_after());
+            FG_STUCK.store(count, Relaxed);
+            if rearm && let Some(set_options) = functions.dlssg_set_options {
+                // Off now; the next present with an upscaling asks it on again, as after a resize.
+                let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+                // SAFETY: filled options for viewport 0, on the presenting thread.
+                let code = unsafe { set_options(&viewport, &options) };
+                calls.framegen_on = false;
+                calls.framegen_times = 0;
+                FG_PER.store(1, Relaxed);
+                let rearms = FG_REARMS.fetch_add(1, Relaxed) + 1;
+                tracing::warn!(
+                    frame,
+                    presents = rearm_after(),
+                    rearms,
+                    code,
+                    "DLSS Frame Generation showed one frame a present that long with more asked (status 0): switched off to be asked on again"
+                );
+            }
         }
     }
     spent(T_AFTER, began);
+}
+
+/// Presents in a row in which DLSS Frame Generation, on and asked for 2 or more frames,
+/// showed only the rendered one; at [`rearm_after`] of them it is switched off and on again.
+/// Seen 2026-11-27 on an RTX 4070: after Streamline's "Couldn't lock the mutex on sync
+/// present - will skip the present" it stayed on with status 0 and showed one frame a
+/// present for minutes, until the next switch.
+static FG_STUCK: AtomicU32 = AtomicU32::new(0);
+/// Times frame generation was switched off and on again for that.
+static FG_REARMS: AtomicU32 = AtomicU32::new(0);
+
+/// `VICTORY_FRAMEGEN_REARM=<presents>`: how many presents in a row with one frame shown while
+/// more are asked switch frame generation off and on again (90 unless set, about five seconds
+/// at the frame rates it is used at; 0: never).
+fn rearm_after() -> u32 {
+    static AFTER: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *AFTER.get_or_init(|| std::env::var("VICTORY_FRAMEGEN_REARM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(90))
+}
+
+/// One present for [`FG_STUCK`]: the count so far, the frames asked for each rendered one
+/// (0 off), the frames shown and the limit; the new count, and whether to switch off and on.
+fn stuck_step(count: u32, asked: u32, shown: u32, limit: u32) -> (u32, bool) {
+    if limit == 0 || asked < 2 || shown >= 2 {
+        return (0, false);
+    }
+    let count = count + 1;
+    if count >= limit { (0, true) } else { (count, false) }
 }
 
 /// Our swap chain's buffers are about to be made again: frame generation is
@@ -2347,5 +2415,35 @@ mod failing_tests {
         assert!(!dlss_failing(89, 89));
         assert!(!dlss_failing(120, 1000));
         assert!(!dlss_failing(500, 600));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stuck_step;
+
+    /// Frame generation asked for 2 that shows one frame a present for `limit` presents in a
+    /// row is switched off and on again once; a present with 2 shown starts the count again.
+    #[test]
+    fn frame_generation_showing_one_frame_too_long_is_switched_again() {
+        let mut count = 0;
+        for _ in 0..89 {
+            let (next, rearm) = stuck_step(count, 2, 1, 90);
+            assert!(!rearm);
+            count = next;
+        }
+        assert_eq!(stuck_step(count, 2, 1, 90), (0, true));
+        // A present that shows two frames starts the count again.
+        assert_eq!(stuck_step(89, 2, 2, 90), (0, false));
+        assert_eq!(stuck_step(89, 4, 3, 90), (0, false));
+    }
+
+    /// Off, or the switch off by its setting: never counted.
+    #[test]
+    fn frame_generation_off_or_unwatched_is_not_counted() {
+        assert_eq!(stuck_step(89, 0, 1, 90), (0, false));
+        assert_eq!(stuck_step(89, 2, 1, 0), (0, false));
+        // The first presents after a switch on show one frame: counted, not switched yet.
+        assert_eq!(stuck_step(0, 2, 1, 90), (1, false));
     }
 }

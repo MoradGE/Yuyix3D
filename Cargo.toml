@@ -12,6 +12,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]
+mimalloc = { version = "0.1", default-features = false }
 # Internal crates
 victory-core = { path = "crates/victory-core" }
 victory-pe = { path = "crates/victory-pe" }
@@ -71,6 +72,16 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
+# Hot renderer path is CPU-bound on the submission-prep thread; these flags
+# give that path AVX2 autovec and better inlining across crate boundaries.
+# ThinLTO roughly doubles link time but typically buys 3-5 % on tight loops;
+# codegen-units=1 adds another 1-3 %.
+# (No panic=abort: the guest's panics are caught by `catch_unwind` in
+# `victory-gpu` — `land.rs`, `aside.rs`, `list/thin.rs`, `queue/behind.rs` —
+# so unwinding must stay.)
+lto = "thin"
+codegen-units = 1
+incremental = false
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),

@@ -196,7 +196,32 @@ impl Host {
                     let _ = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device);
                 }
                 if device.is_none() {
-                    D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                    // No hardware adapter was picked above: the adapter DXGI
+                    // ranks first for performance, as the game's host device
+                    // (victory-gpu `fast_adapter`) does. Adapter 0 drives the
+                    // main display and can be a CPU's integrated GPU (with
+                    // the monitor asleep, a Ryzen's Radeon took these
+                    // pipelines and its compiler crashed on one of them).
+                    // `VICTORY_GPU_PREFERENCE=0`: adapter 0, as before.
+                    let fast = (std::env::var("VICTORY_GPU_PREFERENCE").as_deref() != Ok("0"))
+                        .then(|| {
+                            CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0))
+                                .and_then(|f| {
+                                    f.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                                        0,
+                                        DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                                    )
+                                })
+                                .ok()
+                        })
+                        .flatten()
+                        .filter(|a| a.GetDesc1().is_ok_and(|d| d.Flags & 2 == 0));
+                    match &fast {
+                        Some(adapter) => {
+                            D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?
+                        }
+                        None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?,
+                    }
                 }
                 // A machine without a graphics card gives the software
                 // adapter as its default device (a hosted test runner,

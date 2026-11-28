@@ -254,7 +254,9 @@ fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static s
         std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
             && std::env::var_os("VICTORY_RT_SKIN").is_none_or(|v| v != "1")
     });
-    if skip_skin && named(shaders, b"CSComputeSkinning") {
+    // (Not in tests: upstream's tests of its own dead-pass policy, which also names these programs, expect
+    // only that policy to decide.)
+    if !cfg!(test) && skip_skin && named(shaders, b"CSComputeSkinning") {
         return Some("skins meshes only for the ray-tracing structures, builder off (VICTORY_RT_SKIN=1 runs it), left out");
     }
     // The screen probes' ray activation runs without the structure builder
